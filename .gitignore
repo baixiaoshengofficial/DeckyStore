@@ -1,0 +1,16 @@
+node_modules/
+dist/
+__pycache__/
+*.pyc
+.vscode/
+defaults/emulators/
+
+newfreedeck_core/target/
+*.so
+.cache/
+.pytest_cache/
+release/
+defaults/
+
+.tmp/
+.venv/

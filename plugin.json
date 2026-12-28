@@ -1,0 +1,11 @@
+{
+  "name": "DeckyStore",
+  "author": "DeckyStore contributors",
+  "flags": [],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility", "game-library"],
+    "description": "管理游戏库、下载、模拟器与云存档",
+    "image": ""
+  }
+}

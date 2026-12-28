@@ -1,0 +1,2864 @@
+# tianyi_client.py - 天翼官方接口客户端
+#
+# 该模块封装登录校验、分享解析、直链获取。
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import html
+import json
+import logging
+import os
+import platform
+import re
+import ssl
+import subprocess
+import shutil
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse, unquote
+
+try:
+    # 某些 Decky 运行环境可能缺少 xml 标准库子模块，做兼容降级。
+    from xml.etree import ElementTree as ET
+except Exception:
+    ET = None  # type: ignore[assignment]
+
+import aiohttp
+
+TLS_CA_CANDIDATE_FILES = (
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/cert.pem",
+    "/etc/openssl/certs/ca-certificates.crt",
+)
+_XML_TOKEN_RE = re.compile(
+    r"<(?P<tag>[A-Za-z_][\w:\-\.]*)[^>]*>(?P<body>.*?)</\1>",
+    re.DOTALL,
+)
+_JSONP_RE = re.compile(r"^\s*[\w\.\$]+\((?P<body>[\s\S]+)\)\s*;?\s*$")
+_SHARE_ID_PATTERNS = (
+    re.compile(r'"share[Ii][Dd]"\s*:\s*"(?P<id>[A-Za-z0-9_-]{4,})"'),
+    re.compile(r'"share[Ii][Dd]"\s*:\s*(?P<id>[A-Za-z0-9_-]{4,})'),
+    re.compile(r"\bshare[Ii][Dd]\s*[:=]\s*['\"]?(?P<id>[A-Za-z0-9_-]{4,})['\"]?"),
+    re.compile(r"[?&]shareId=(?P<id>[A-Za-z0-9_-]{4,})", re.IGNORECASE),
+)
+_LOGGER = logging.getLogger("freedeck")
+_DEFAULT_BROWSER_UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.6478.183 Safari/537.36"
+)
+_JS_SHARE_RESOLVER_RELATIVE_PATH = ("backend", "tianyi_share_resolver.js")
+_JS_CLOUD_UPLOAD_RELATIVE_PATHS: Tuple[Tuple[str, str], ...] = (
+    ("backend", "tianyi_cloud_upload.js"),
+    ("backend", "tianyi_cloud_upload.cjs"),
+)
+_NODE_BIN_CACHE = ""
+_SHARE_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{4,}$")
+
+
+def _ensure_executable(path: str) -> None:
+    """确保二进制具备可执行权限（避免 zip/安装丢失可执行位）。"""
+    target = str(path or "").strip()
+    if not target:
+        return
+    try:
+        mode = os.stat(target).st_mode
+        if mode & 0o111:
+            return
+        os.chmod(target, mode | 0o755)
+    except Exception:
+        return
+
+
+def _resolve_node_binary() -> str:
+    """解析可用的 node 运行时路径。
+
+    优先级：
+    1) 环境变量 `FREDECK_NODE_BIN`
+    2) 插件内置 `defaults/node/<arch>/node`
+    3) 系统 `node`（PATH）
+    """
+    global _NODE_BIN_CACHE
+    cached = str(_NODE_BIN_CACHE or "").strip()
+    if cached:
+        return cached
+
+    override = str(os.environ.get("FREDECK_NODE_BIN", "") or "").strip()
+    if override:
+        resolved = os.path.realpath(os.path.expanduser(override))
+        if os.path.isfile(resolved):
+            _ensure_executable(resolved)
+            _NODE_BIN_CACHE = resolved
+            return resolved
+
+    roots: List[Path] = []
+    plugin_dir = str(os.environ.get("DECKY_PLUGIN_DIR", "") or "").strip()
+    if plugin_dir:
+        try:
+            roots.append(Path(plugin_dir).resolve())
+        except Exception:
+            pass
+    try:
+        roots.append(Path(__file__).resolve().parents[2])
+    except Exception:
+        pass
+
+    seen: set[str] = set()
+    ordered_roots: List[Path] = []
+    for root in roots:
+        key = str(root)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        ordered_roots.append(root)
+
+    machine = str(platform.machine() or "").lower()
+    relative_candidates: List[Tuple[str, ...]] = []
+    if machine in {"x86_64", "amd64"}:
+        relative_candidates.append(("defaults", "node", "linux-x64", "node"))
+    if machine in {"aarch64", "arm64"}:
+        relative_candidates.append(("defaults", "node", "linux-arm64", "node"))
+    relative_candidates.extend(
+        [
+            ("defaults", "node", "node"),
+            ("defaults", "node", "bin", "node"),
+        ]
+    )
+
+    for root in ordered_roots:
+        for rel in relative_candidates:
+            candidate = root.joinpath(*rel)
+            try:
+                if candidate.is_file():
+                    resolved = str(candidate)
+                    _ensure_executable(resolved)
+                    _NODE_BIN_CACHE = resolved
+                    return resolved
+            except Exception:
+                continue
+
+    system = shutil.which("node") or "node"
+    _NODE_BIN_CACHE = system
+    return system
+
+@dataclass
+class ResolvedFile:
+    """分享解析出的文件项。"""
+
+    file_id: str
+    name: str
+    size: int
+    is_folder: bool
+    path: str = ""
+    folder_path: str = ""
+
+    def to_dict(self) -> Dict[str, object]:
+        """转字典给前端使用。"""
+        return asdict(self)
+
+
+@dataclass
+class ResolvedShare:
+    """分享解析结果。"""
+
+    share_code: str
+    share_id: str
+    pwd: str
+    files: List[ResolvedFile]
+
+    def to_dict(self) -> Dict[str, object]:
+        """转字典给前端使用。"""
+        return {
+            "share_code": self.share_code,
+            "share_id": self.share_id,
+            "pwd": self.pwd,
+            "files": [f.to_dict() for f in self.files],
+        }
+
+
+@dataclass(frozen=True)
+class ShareRequestProfile:
+    """分享接口请求画像。"""
+
+    name: str
+    host: str
+    endpoint: str
+    method: str = "GET"
+    use_form: bool = False
+
+
+_SHARE_INFO_PROFILES: Tuple[ShareRequestProfile, ...] = (
+    ShareRequestProfile(
+        name="getShareInfoByCodeV2_get_cloud_query",
+        host="cloud.189.cn",
+        endpoint="/api/open/share/getShareInfoByCodeV2.action",
+        method="GET",
+        use_form=False,
+    ),
+    ShareRequestProfile(
+        name="getShareInfoByCodeV2_post_cloud_form",
+        host="cloud.189.cn",
+        endpoint="/api/open/share/getShareInfoByCodeV2.action",
+        method="POST",
+        use_form=True,
+    ),
+    ShareRequestProfile(
+        name="getShareInfoByCodeV2_post_api_form",
+        host="api.cloud.189.cn",
+        endpoint="/open/share/getShareInfoByCodeV2.action",
+        method="POST",
+        use_form=True,
+    ),
+)
+
+_SHARE_CHECK_PROFILES: Tuple[ShareRequestProfile, ...] = (
+    ShareRequestProfile(
+        name="checkAccessCode_get_cloud_query",
+        host="cloud.189.cn",
+        endpoint="/api/open/share/checkAccessCode.action",
+        method="GET",
+        use_form=False,
+    ),
+    ShareRequestProfile(
+        name="checkAccessCode_post_cloud_form",
+        host="cloud.189.cn",
+        endpoint="/api/open/share/checkAccessCode.action",
+        method="POST",
+        use_form=True,
+    ),
+    ShareRequestProfile(
+        name="checkAccessCode_post_api_form",
+        host="api.cloud.189.cn",
+        endpoint="/open/share/checkAccessCode.action",
+        method="POST",
+        use_form=True,
+    ),
+)
+
+_SHARE_LIST_PROFILES: Tuple[ShareRequestProfile, ...] = (
+    ShareRequestProfile(
+        name="listShareDir_get_cloud_query",
+        host="cloud.189.cn",
+        endpoint="/api/open/share/listShareDir.action",
+        method="GET",
+        use_form=False,
+    ),
+    ShareRequestProfile(
+        name="listShareDir_get_api_query",
+        host="api.cloud.189.cn",
+        endpoint="/open/share/listShareDir.action",
+        method="GET",
+        use_form=False,
+    ),
+    ShareRequestProfile(
+        name="listShareDir_post_cloud_form",
+        host="cloud.189.cn",
+        endpoint="/api/open/share/listShareDir.action",
+        method="POST",
+        use_form=True,
+    ),
+)
+
+
+class TianyiApiError(RuntimeError):
+    """天翼接口异常。"""
+
+    def __init__(self, message: str, *, diagnostics: Optional[Dict[str, object]] = None):
+        super().__init__(str(message))
+        self.diagnostics: Dict[str, object] = diagnostics or {}
+
+
+def parse_share_url(share_url: str) -> Tuple[str, str]:
+    """解析分享链接，返回 share_code 与 pwd。"""
+    raw = (share_url or "").strip()
+    if not raw:
+        raise TianyiApiError("分享链接为空")
+
+    def _looks_like_share_code(text: str) -> bool:
+        candidate = str(text or "").strip()
+        if not candidate:
+            return False
+        if any(ch in candidate for ch in ("/", "?", "&", "#", " ")):
+            return False
+        return bool(_SHARE_CODE_RE.fullmatch(candidate))
+
+    # 允许用户仅粘贴 shareCode（例如聊天里单独发的短码）。
+    if _looks_like_share_code(raw):
+        return raw, ""
+
+    # 允许缺少 scheme 的链接，例如 cloud.189.cn/t/xxxx?pwd=yyyy
+    if raw.startswith(("cloud.189.cn/", "www.cloud.189.cn/", "m.cloud.189.cn/", "h5.cloud.189.cn/")):
+        raw = "https://" + raw
+
+    parsed = urlparse(raw)
+    host = (parsed.netloc or "").lower()
+    allowed_hosts = {
+        "cloud.189.cn",
+        "www.cloud.189.cn",
+        "m.cloud.189.cn",
+        "h5.cloud.189.cn",
+    }
+    if host and host not in allowed_hosts:
+        raise TianyiApiError("链接格式无效，仅支持 cloud.189.cn 分享链接")
+    if not host:
+        # 尝试从文本中提取分享链接/参数（避免用户粘贴了多余文案）。
+        m = re.search(r"(https?://[^\s]+)", raw)
+        if m:
+            return parse_share_url(m.group(1))
+        raise TianyiApiError("链接格式无效，仅支持 cloud.189.cn 分享链接")
+
+    path_parts = [part for part in (parsed.path or "").split("/") if part]
+    qs = parse_qs(parsed.query or "", keep_blank_values=True)
+
+    def _get_first_param(source: Dict[str, List[str]], keys: Sequence[str]) -> str:
+        lower_map = {str(k).strip().lower(): v for k, v in source.items()}
+        for key in keys:
+            name = str(key).strip().lower()
+            values = source.get(key) or lower_map.get(name) or []
+            if not values:
+                continue
+            value = str(values[0] or "").strip()
+            if value:
+                return value
+        return ""
+
+    pwd = _get_first_param(qs, ("pwd", "accessCode", "accesscode", "access_code"))
+
+    share_code = ""
+    if len(path_parts) >= 2 and path_parts[0] in {"t", "s"}:
+        share_code = str(path_parts[1] or "").strip()
+    if not share_code:
+        # 兼容 web/share?code=xxxx、shareCode=xxxx、以及接口链接参数 shareCode=xxxx
+        share_code = _get_first_param(qs, ("shareCode", "sharecode", "share_code", "code"))
+    if not share_code and path_parts:
+        # 兜底：在 path 中寻找 /t/<code> 或 /s/<code>
+        for idx, part in enumerate(path_parts):
+            if part in {"t", "s"} and idx + 1 < len(path_parts):
+                share_code = str(path_parts[idx + 1] or "").strip()
+                if share_code:
+                    break
+
+    share_code = unquote(str(share_code or "").strip())
+    pwd = unquote(str(pwd or "").strip())
+
+    if not share_code:
+        raise TianyiApiError("链接格式无效，缺少 shareCode（示例：https://cloud.189.cn/t/xxxx 或 https://cloud.189.cn/web/share?code=xxxx）")
+    if not _looks_like_share_code(share_code):
+        # 仅做弱校验：避免明显错误导致后续接口链路浪费时间。
+        raise TianyiApiError("链接格式无效，shareCode 不合法")
+
+    return share_code, pwd
+
+
+def _now_ms() -> int:
+    """返回毫秒时间戳。"""
+    return int(time.time() * 1000)
+
+
+def _get_json_value(payload: Dict[str, object], *keys: str) -> str:
+    """按候选键提取字符串值。"""
+    lower_map: Dict[str, object] = {}
+    for raw_key, raw_value in payload.items():
+        lower_map[str(raw_key).strip().lower()] = raw_value
+    for key in keys:
+        value = payload.get(key)
+        if value is None:
+            value = lower_map.get(str(key).strip().lower())
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    target_keys = {str(key).strip().lower() for key in keys if str(key).strip()}
+    if not target_keys:
+        return ""
+    stack: List[object] = [payload]
+    visited_ids = set()
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in visited_ids:
+            continue
+        visited_ids.add(obj_id)
+        if isinstance(current, dict):
+            for raw_key, raw_value in current.items():
+                key_name = str(raw_key).strip().lower()
+                if key_name in target_keys:
+                    text = str(raw_value or "").strip()
+                    if text:
+                        return text
+                if isinstance(raw_value, (dict, list)):
+                    stack.append(raw_value)
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return ""
+
+
+def _parse_int(value: object, default: int = 0) -> int:
+    """解析整数。"""
+    try:
+        return int(str(value))
+    except Exception:
+        return default
+
+
+def _as_optional_int(value: object) -> Optional[int]:
+    """解析可选整数。"""
+    try:
+        if value is None:
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        return int(text)
+    except Exception:
+        return None
+
+
+def _extract_api_error(payload: Dict[str, object]) -> str:
+    """提取接口错误码与错误文案。"""
+    code, message = _extract_api_error_parts(payload)
+    if code and message:
+        return f"code={code}, msg={message}"
+    if message:
+        return message
+    if code:
+        return f"code={code}"
+    return ""
+
+
+def _extract_api_error_parts(payload: Dict[str, object]) -> Tuple[str, str]:
+    """提取接口错误码与错误文案原始字段。"""
+    if not isinstance(payload, dict):
+        return "", ""
+    code = _get_json_value(payload, "res_code", "resCode", "code", "errorCode")
+    message = _get_json_value(
+        payload,
+        "res_message",
+        "resMessage",
+        "msg",
+        "message",
+        "errorMsg",
+        "errorMessage",
+        "desc",
+        "description",
+    )
+    return code, message
+
+
+def _is_share_audit_not_pass(payload: Dict[str, object]) -> bool:
+    """判断接口返回是否为分享审核拦截。"""
+    code, message = _extract_api_error_parts(payload)
+    if str(code or "").strip().lower() == "shareauditnotpass":
+        return True
+    lowered = str(message or "").strip().lower()
+    return "share audit not pass" in lowered
+
+
+def _extract_share_audit_not_pass_from_attempts(attempts: Sequence[Dict[str, object]]) -> Tuple[str, str]:
+    """从解析尝试记录中提取审核拦截错误。"""
+    for item in list(attempts or []):
+        for raw in (item.get("message"), item.get("body_preview")):
+            text = str(raw or "").strip()
+            lowered = text.lower()
+            if "shareauditnotpass" in lowered or "share audit not pass" in lowered:
+                return "ShareAuditNotPass", "share audit not pass."
+    return "", ""
+
+
+def _short_text(text: str, limit: int = 280) -> str:
+    """裁剪长文本并转单行，避免日志污染。"""
+    raw = str(text or "").replace("\r", "\\r").replace("\n", "\\n")
+    if len(raw) <= limit:
+        return raw
+    return raw[:limit] + "..."
+
+
+def _normalize_json_payload(data: object) -> Dict[str, object]:
+    """把接口返回统一规整为字典结构。"""
+    if isinstance(data, dict):
+        return data
+
+    if isinstance(data, list):
+        if len(data) == 1 and isinstance(data[0], dict):
+            return data[0]
+        return {"_raw_list": data}
+
+    if isinstance(data, str):
+        raw = str(data or "").strip()
+        if not raw:
+            return {"_raw_text": ""}
+
+        if raw.startswith("<"):
+            xml_payload = _try_parse_xml_payload(raw)
+            if isinstance(xml_payload, dict):
+                return xml_payload
+
+        jsonp_match = _JSONP_RE.match(raw)
+        if jsonp_match:
+            inner = str(jsonp_match.group("body") or "").strip()
+            try:
+                return _normalize_json_payload(json.loads(inner))
+            except Exception:
+                pass
+
+        if raw.startswith("{") or raw.startswith("["):
+            try:
+                return _normalize_json_payload(json.loads(raw))
+            except Exception:
+                pass
+
+        return {"message": raw, "_raw_text": raw}
+
+    return {"value": data}
+
+
+def _find_nested_value(payload: Dict[str, object], *keys: str) -> object:
+    """在任意层级查找目标键对应的值。"""
+    target_keys = {str(key).strip().lower() for key in keys if str(key).strip()}
+    if not target_keys:
+        return None
+
+    stack: List[object] = [payload]
+    visited_ids = set()
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in visited_ids:
+            continue
+        visited_ids.add(obj_id)
+
+        if isinstance(current, dict):
+            for raw_key, raw_value in current.items():
+                key_name = str(raw_key).strip().lower()
+                if key_name in target_keys:
+                    return raw_value
+                if isinstance(raw_value, (dict, list)):
+                    stack.append(raw_value)
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return None
+
+
+def _extract_share_id_from_text(raw_text: str) -> str:
+    """从文本（HTML/URL）中提取 shareId。"""
+    text = str(raw_text or "")
+    if not text:
+        return ""
+    for pattern in _SHARE_ID_PATTERNS:
+        match = pattern.search(text)
+        if not match:
+            continue
+        share_id = str(match.group("id") or "").strip()
+        if share_id:
+            return share_id
+    return ""
+
+
+def _append_attempt(
+    attempts: List[Dict[str, object]],
+    *,
+    step: str,
+    endpoint: str,
+    ok: bool,
+    message: str = "",
+    share_id: str = "",
+    host: str = "",
+    method: str = "",
+    profile: str = "",
+    status: Optional[int] = None,
+    body_type: str = "",
+    body_preview: str = "",
+) -> None:
+    """记录 shareId 解析尝试，便于最终诊断。"""
+    item: Dict[str, object] = {
+        "step": str(step or ""),
+        "endpoint": str(endpoint or ""),
+        "ok": bool(ok),
+    }
+    if message:
+        item["message"] = _short_text(message, 320)
+    if share_id:
+        item["share_id"] = str(share_id)
+    if host:
+        item["host"] = str(host)
+    if method:
+        item["method"] = str(method).upper()
+    if profile:
+        item["profile"] = str(profile)
+    if status is not None:
+        item["status"] = int(status)
+    if body_type:
+        item["body_type"] = str(body_type)
+    if body_preview:
+        item["body_preview"] = _short_text(body_preview, 320)
+    attempts.append(item)
+
+
+def _detect_body_type(raw_text: str) -> str:
+    """识别响应体类型。"""
+    stripped = str(raw_text or "").strip()
+    if not stripped:
+        return "empty"
+    lower = stripped[:128].lower()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return "json"
+    if _JSONP_RE.match(stripped):
+        return "jsonp"
+    if stripped.startswith("<"):
+        if "<!doctype html" in lower or "<html" in lower:
+            return "html"
+        return "xml"
+    return "text"
+
+
+def _share_browser_headers(
+    cookie: str,
+    *,
+    referer_url: str,
+    use_form: bool,
+    include_sign_type: bool,
+) -> Dict[str, str]:
+    """构建分享接口浏览器画像请求头。"""
+    headers: Dict[str, str] = {
+        "User-Agent": _DEFAULT_BROWSER_UA,
+        "Cookie": str(cookie or ""),
+        # 与 Gamebox 保持一致，降低服务端返回空体概率。
+        "Accept": "application/json;charset=UTF-8",
+        "Referer": str(referer_url or "https://cloud.189.cn/"),
+    }
+    if include_sign_type:
+        headers["Sign-Type"] = "1"
+    if use_form:
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+    return headers
+
+
+def _build_profile_url(profile: ShareRequestProfile, query_params: Dict[str, str]) -> str:
+    """按画像与 query 参数构建 URL。"""
+    url = f"https://{profile.host}{profile.endpoint}"
+    if query_params:
+        url = url + "?" + urlencode(query_params)
+    return url
+
+
+async def _request_share_profile(
+    session: aiohttp.ClientSession,
+    *,
+    cookie: str,
+    profile: ShareRequestProfile,
+    query_params: Optional[Dict[str, str]] = None,
+    form_params: Optional[Dict[str, str]] = None,
+    referer_url: str,
+    allow_redirects: bool = True,
+) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """按请求画像请求分享接口并返回 payload + 诊断元信息。"""
+    method = str(profile.method or "GET").strip().upper() or "GET"
+    query_data = {str(k): str(v) for k, v in (query_params or {}).items() if v is not None}
+    form_data = {str(k): str(v) for k, v in (form_params or {}).items() if v is not None}
+    url = _build_profile_url(profile, query_data if method == "GET" else {})
+
+    include_sign_type = "listShareDir.action" in str(profile.endpoint or "")
+    req_kwargs: Dict[str, object] = {
+        "headers": _share_browser_headers(
+            cookie,
+            referer_url=referer_url,
+            use_form=bool(profile.use_form),
+            include_sign_type=include_sign_type,
+        ),
+        "allow_redirects": bool(allow_redirects),
+    }
+    if method != "GET":
+        if profile.use_form:
+            req_kwargs["data"] = form_data or query_data
+        elif query_data:
+            url = _build_profile_url(profile, query_data)
+            if form_data:
+                req_kwargs["data"] = form_data
+        elif form_data:
+            req_kwargs["data"] = form_data
+
+    meta: Dict[str, object] = {
+        "host": profile.host,
+        "method": method,
+        "profile": profile.name,
+        "endpoint": profile.endpoint,
+        "status": 0,
+        "body_type": "empty",
+        "body_preview": "",
+    }
+
+    try:
+        async with session.request(method, url, **req_kwargs) as resp:
+            raw_text = await resp.text()
+            body_type = _detect_body_type(raw_text)
+            body_preview = _short_text(raw_text, 320)
+            meta.update(
+                {
+                    "status": int(resp.status),
+                    "body_type": body_type,
+                    "body_preview": body_preview,
+                }
+            )
+
+            if resp.status >= 400:
+                error_payload = _normalize_json_payload(raw_text)
+                error_code, error_message = _extract_api_error_parts(error_payload)
+                if error_code:
+                    meta["error_code"] = error_code
+                if error_message:
+                    meta["error_message"] = error_message
+                if _is_share_audit_not_pass(error_payload):
+                    meta["share_blocked"] = True
+                detail = _extract_api_error(error_payload)
+                message = f"请求失败 status={resp.status} endpoint={profile.endpoint}"
+                if detail:
+                    message = f"{message} ({detail})"
+                raise TianyiApiError(
+                    message,
+                    diagnostics=dict(meta),
+                )
+
+            if not str(raw_text or "").strip():
+                raise TianyiApiError(
+                    f"响应体为空 endpoint={profile.endpoint} status={resp.status}",
+                    diagnostics=dict(meta),
+                )
+
+            payload = _normalize_json_payload(raw_text)
+            if not isinstance(payload, dict):
+                raise TianyiApiError(
+                    f"接口返回格式异常 endpoint={profile.endpoint} type={type(payload).__name__}",
+                    diagnostics=dict(meta),
+                )
+            return payload, meta
+    except TianyiApiError:
+        raise
+    except aiohttp.ClientConnectorCertificateError as exc:
+        raise TianyiApiError(f"TLS证书校验失败: {exc}", diagnostics=dict(meta)) from exc
+    except aiohttp.ClientSSLError as exc:
+        raise TianyiApiError(f"TLS连接失败: {exc}", diagnostics=dict(meta)) from exc
+    except aiohttp.ClientError as exc:
+        raise TianyiApiError(f"网络请求失败: {exc}", diagnostics=dict(meta)) from exc
+
+
+async def _fetch_share_id_from_share_page(
+    session: aiohttp.ClientSession,
+    *,
+    share_code: str,
+    pwd: str,
+    cookie: str,
+) -> str:
+    """访问分享落地页，尝试从 HTML 中提取 shareId。"""
+    params: Dict[str, str] = {}
+    if pwd:
+        params["pwd"] = pwd
+    page_url = f"https://cloud.189.cn/t/{share_code}"
+    if params:
+        page_url = page_url + "?" + urlencode(params)
+
+    try:
+        async with session.get(
+            page_url,
+            headers=_share_browser_headers(
+                cookie,
+                referer_url="https://cloud.189.cn/",
+                use_form=False,
+                include_sign_type=False,
+            ),
+            allow_redirects=True,
+        ) as resp:
+            text = await resp.text()
+            if resp.status >= 400:
+                raise TianyiApiError(
+                    f"分享页请求失败 status={resp.status} endpoint={urlparse(page_url).path or page_url}"
+                )
+            share_id = _extract_share_id_from_text(text)
+            if not share_id:
+                share_id = _extract_share_id_from_text(str(resp.url))
+            if share_id:
+                return share_id
+            raise TianyiApiError(
+                "分享页解析失败：未找到shareId"
+                + f" endpoint={urlparse(page_url).path or page_url} body={_short_text(text)}"
+            )
+    except aiohttp.ClientConnectorCertificateError as exc:
+        raise TianyiApiError(f"TLS证书校验失败: {exc}") from exc
+    except aiohttp.ClientSSLError as exc:
+        raise TianyiApiError(f"TLS连接失败: {exc}") from exc
+    except aiohttp.ClientError as exc:
+        raise TianyiApiError(f"网络请求失败: {exc}") from exc
+
+
+def _get_js_share_resolver_path() -> str:
+    """定位 JS 分享解析器路径。"""
+    candidates: List[Path] = []
+
+    plugin_dir = str(os.environ.get("DECKY_PLUGIN_DIR", "") or "").strip()
+    if plugin_dir:
+        candidates.append(Path(plugin_dir, *_JS_SHARE_RESOLVER_RELATIVE_PATH))
+
+    # py_modules/tianyi_client.py -> plugin_root/backend/tianyi_share_resolver.js
+    candidates.append(Path(__file__).resolve().parents[2].joinpath(*_JS_SHARE_RESOLVER_RELATIVE_PATH))
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except Exception:
+            continue
+    return ""
+
+
+def _build_resolved_share_from_payload(data: Dict[str, object]) -> ResolvedShare:
+    """将 JS 解析器返回值转换为 ResolvedShare。"""
+    if not isinstance(data, dict):
+        raise TianyiApiError("JS 解析器返回格式异常")
+
+    share_code = str(data.get("share_code", "") or "").strip()
+    share_id = str(data.get("share_id", "") or "").strip()
+    pwd = str(data.get("pwd", "") or "").strip()
+    if not share_code or not share_id:
+        raise TianyiApiError("JS 解析器返回缺少 share_code/share_id")
+
+    files_raw = data.get("files")
+    files: List[ResolvedFile] = []
+    if isinstance(files_raw, list):
+        for item in files_raw:
+            if not isinstance(item, dict):
+                continue
+            file_id = str(item.get("file_id", "") or "").strip()
+            if not file_id:
+                continue
+            name = str(item.get("name", "") or "").strip() or f"file-{file_id}"
+            size = _parse_int(item.get("size", 0), 0)
+            is_folder = bool(item.get("is_folder", False))
+            files.append(
+                ResolvedFile(
+                    file_id=file_id,
+                    name=name,
+                    size=max(0, size),
+                    is_folder=is_folder,
+                )
+            )
+
+    return ResolvedShare(
+        share_code=share_code,
+        share_id=share_id,
+        pwd=pwd,
+        files=files,
+    )
+
+
+async def _resolve_share_via_js(share_url: str, cookie: str) -> ResolvedShare:
+    """使用 JS 版链路解析分享（复刻 GameBox 顺序）。"""
+    script_path = _get_js_share_resolver_path()
+    if not script_path:
+        raise TianyiApiError("JS 解析器不存在")
+
+    payload = json.dumps(
+        {
+            "share_url": str(share_url or "").strip(),
+            "cookie": str(cookie or "").strip(),
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+
+    def _build_node_env() -> Dict[str, str]:
+        env: Dict[str, str] = {}
+        for key, value in os.environ.items():
+            k = str(key or "").strip()
+            if not k:
+                continue
+            env[k] = str(value or "")
+
+        # Decky/打包环境可能注入 _MEI 临时库路径，导致 node 链接到错误 libcrypto。
+        ld_orig = str(env.get("LD_LIBRARY_PATH_ORIG", "") or "").strip()
+        if ld_orig:
+            env["LD_LIBRARY_PATH"] = ld_orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env.pop("_MEIPASS2", None)
+
+        if not str(env.get("PATH", "")).strip():
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        return env
+
+    node_env = _build_node_env()
+    node_bin = _resolve_node_binary()
+
+    def _run_node() -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [node_bin, script_path],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=node_env,
+            check=False,
+            timeout=28.0,
+        )
+
+    try:
+        completed = await asyncio.to_thread(_run_node)
+    except FileNotFoundError as exc:
+        raise TianyiApiError("未找到可用 Node 运行时，无法启用 JS 解析器") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TianyiApiError("JS 解析器执行超时") from exc
+    except Exception as exc:
+        raise TianyiApiError(f"启动 JS 解析器失败: {exc}") from exc
+
+    raw_out = bytes(completed.stdout or b"").decode("utf-8", errors="ignore").strip()
+    raw_err = bytes(completed.stderr or b"").decode("utf-8", errors="ignore").strip()
+
+    if int(completed.returncode or 0) != 0:
+        raise TianyiApiError(f"JS 解析器执行失败: {raw_err or f'code={completed.returncode}'}")
+    if not raw_out:
+        raise TianyiApiError(f"JS 解析器无输出: {raw_err or 'empty_stdout'}")
+
+    try:
+        result = json.loads(raw_out)
+    except Exception as exc:
+        raise TianyiApiError(f"JS 解析器输出非 JSON: {exc}; out={_short_text(raw_out)}") from exc
+
+    if not isinstance(result, dict):
+        raise TianyiApiError("JS 解析器输出结构异常")
+
+    ok = bool(result.get("ok", False))
+    if not ok:
+        error_message = str(result.get("error", "") or "JS 解析失败").strip()
+        diagnostics = result.get("diagnostics")
+        if isinstance(diagnostics, dict) and diagnostics:
+            raise TianyiApiError(error_message, diagnostics=diagnostics)
+        raise TianyiApiError(error_message)
+
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise TianyiApiError("JS 解析器缺少 data")
+    return _build_resolved_share_from_payload(data)
+
+
+def _headers(cookie: str) -> Dict[str, str]:
+    """构建基础请求头。"""
+    return {
+        "User-Agent": _DEFAULT_BROWSER_UA,
+        "Cookie": cookie,
+        "Accept": "application/json, text/plain, */*",
+    }
+
+
+def _build_tls_context() -> ssl.SSLContext:
+    """构建统一 TLS 上下文，兼容 SteamOS 证书链差异。"""
+    candidates: List[str] = []
+    env_cert_file = str(os.environ.get("SSL_CERT_FILE", "") or "").strip()
+    if env_cert_file:
+        candidates.append(env_cert_file)
+    candidates.extend(list(TLS_CA_CANDIDATE_FILES))
+
+    try:
+        import certifi  # type: ignore
+
+        certifi_path = str(certifi.where() or "").strip()
+        if certifi_path:
+            candidates.append(certifi_path)
+    except Exception:
+        pass
+
+    dedup: List[str] = []
+    seen = set()
+    for raw in candidates:
+        path = os.path.realpath(os.path.expanduser(str(raw).strip()))
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        dedup.append(path)
+
+    for path in dedup:
+        if not os.path.isfile(path):
+            continue
+        try:
+            return ssl.create_default_context(cafile=path)
+        except Exception:
+            continue
+
+    context = ssl.create_default_context()
+
+    # 仅用于紧急排障，默认保持证书校验开启。
+    insecure_flag = str(os.environ.get("FREEDECK_QR_INSECURE_TLS", "") or "").strip().lower()
+    if insecure_flag in {"1", "true", "yes"}:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def _create_session(*, timeout: aiohttp.ClientTimeout) -> aiohttp.ClientSession:
+    """创建带 TLS 修复的会话。"""
+    connector = aiohttp.TCPConnector(ssl=_build_tls_context())
+    return aiohttp.ClientSession(timeout=timeout, connector=connector)
+
+
+def _strip_xml_tag(tag: str) -> str:
+    """去掉 XML 标签命名空间前缀。"""
+    text = str(tag or "")
+    if "}" in text:
+        return text.split("}", 1)[1]
+    return text
+
+
+def _xml_node_to_value(node: ET.Element) -> object:
+    """递归把 XML 节点转换为字典/文本。"""
+    children = list(node)
+    if not children:
+        return (node.text or "").strip()
+
+    payload: Dict[str, object] = {}
+    for child in children:
+        key = _strip_xml_tag(child.tag)
+        value = _xml_node_to_value(child)
+        if key in payload:
+            current = payload[key]
+            if isinstance(current, list):
+                current.append(value)
+            else:
+                payload[key] = [current, value]
+        else:
+            payload[key] = value
+    return payload
+
+
+def _merge_xml_value(payload: Dict[str, object], key: str, value: object) -> None:
+    """合并重复 XML 节点。"""
+    if key in payload:
+        current = payload[key]
+        if isinstance(current, list):
+            current.append(value)
+        else:
+            payload[key] = [current, value]
+        return
+    payload[key] = value
+
+
+def _try_parse_xml_payload_fallback(text: str) -> Optional[Dict[str, object]]:
+    """在缺少 xml.etree 时，使用轻量规则解析 XML。"""
+    raw = str(text or "").strip()
+    if not raw.startswith("<"):
+        return None
+
+    def _parse_fragment(fragment: str) -> Optional[Dict[str, object]]:
+        matches = list(_XML_TOKEN_RE.finditer(fragment))
+        if not matches:
+            return None
+
+        payload: Dict[str, object] = {}
+        for match in matches:
+            tag = _strip_xml_tag(match.group("tag"))
+            body = str(match.group("body") or "").strip()
+            nested = _parse_fragment(body)
+            value: object = nested if isinstance(nested, dict) and nested else html.unescape(body)
+            _merge_xml_value(payload, tag, value)
+        return payload
+
+    parsed = _parse_fragment(raw)
+    if not parsed:
+        return None
+    if len(parsed) == 1:
+        only_key = next(iter(parsed.keys()))
+        only_value = parsed[only_key]
+        if isinstance(only_value, dict):
+            return only_value
+    return parsed
+
+
+def _try_parse_xml_payload(text: str) -> Optional[Dict[str, object]]:
+    """尝试解析 XML 文本为字典。"""
+    raw = str(text or "").strip()
+    if not raw.startswith("<"):
+        return None
+    if ET is None:
+        return _try_parse_xml_payload_fallback(raw)
+    try:
+        root = ET.fromstring(raw)
+    except Exception:
+        return _try_parse_xml_payload_fallback(raw)
+
+    value = _xml_node_to_value(root)
+    if isinstance(value, dict):
+        return value
+    return {_strip_xml_tag(root.tag): value}
+
+
+async def _json_get(
+    session: aiohttp.ClientSession,
+    url: str,
+    cookie: str,
+    *,
+    allow_redirects: bool = False,
+) -> Dict[str, object]:
+    """执行 GET 并返回 JSON。"""
+    try:
+        async with session.get(
+            url,
+            headers=_headers(cookie),
+            allow_redirects=allow_redirects,
+        ) as resp:
+            raw_text = await resp.text()
+            if resp.status >= 400:
+                raise TianyiApiError(
+                    f"请求失败 status={resp.status} endpoint={urlparse(url).path or url} body={_short_text(raw_text)}"
+                )
+            if not str(raw_text or "").strip():
+                raise TianyiApiError(
+                    f"响应体为空 endpoint={urlparse(url).path or url} status={resp.status}"
+                )
+            try:
+                data = json.loads(raw_text)
+            except Exception as exc:
+                xml_payload = _try_parse_xml_payload(raw_text)
+                if isinstance(xml_payload, dict):
+                    return xml_payload
+                raise TianyiApiError(
+                    "响应解析失败（JSON/XML均不可用）"
+                    + f" endpoint={urlparse(url).path or url} status={resp.status}: {exc}; body={_short_text(raw_text)}"
+                ) from exc
+
+            if not isinstance(data, dict):
+                _LOGGER.warning(
+                    "天翼接口返回非对象JSON: endpoint=%s type=%s body=%s",
+                    urlparse(url).path or url,
+                    type(data).__name__,
+                    _short_text(raw_text),
+                )
+            payload = _normalize_json_payload(data)
+            if not isinstance(payload, dict):
+                raise TianyiApiError(
+                    f"接口返回格式异常 endpoint={urlparse(url).path or url} type={type(data).__name__}"
+                )
+            return payload
+    except aiohttp.ClientConnectorCertificateError as exc:
+        raise TianyiApiError(f"TLS证书校验失败: {exc}") from exc
+    except aiohttp.ClientSSLError as exc:
+        raise TianyiApiError(f"TLS连接失败: {exc}") from exc
+    except aiohttp.ClientError as exc:
+        raise TianyiApiError(f"网络请求失败: {exc}") from exc
+
+
+def _is_success(payload: Dict[str, object]) -> bool:
+    """兼容多种成功标识。"""
+    status = _get_json_value(payload, "res_code", "resCode", "status", "result")
+    if status in {"0", "SUCCESS", "success", "200"}:
+        return True
+    if payload.get("success") is True:
+        return True
+    success_text = _get_json_value(payload, "success")
+    if success_text.lower() == "true":
+        return True
+    code = _get_json_value(payload, "code")
+    if code in {"0", "200"}:
+        return True
+    # 部分接口成功时仅返回数据，不含 code。
+    if _get_json_value(payload, "shareId", "shareID", "shareid", "userAccount", "name", "nickName"):
+        return True
+    stack: List[object] = [payload]
+    visited_ids = set()
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in visited_ids:
+            continue
+        visited_ids.add(obj_id)
+        if isinstance(current, dict):
+            for raw_key, raw_value in current.items():
+                if str(raw_key).strip().lower() == "filelistao":
+                    return True
+                if isinstance(raw_value, (dict, list)):
+                    stack.append(raw_value)
+        elif isinstance(current, list):
+            for item in current:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+    return False
+
+
+async def get_user_account(cookie: str) -> Optional[str]:
+    """校验登录态并返回账号标识。"""
+    cookie = (cookie or "").strip()
+    if not cookie:
+        return None
+
+    url = f"https://cloud.189.cn/api/portal/v2/getUserBriefInfo.action?noCache={_now_ms()}"
+    timeout = aiohttp.ClientTimeout(total=12)
+    async with _create_session(timeout=timeout) as session:
+        payload = await _json_get(session, url, cookie, allow_redirects=False)
+    if not _is_success(payload):
+        return None
+    account = _get_json_value(payload, "userAccount", "name", "nickName")
+    return account or None
+
+
+async def resolve_share(share_url: str, cookie: str, *, root_dir_file_id: str = "") -> ResolvedShare:
+    """解析分享链接，返回分享文件清单。"""
+    share_code, pwd = parse_share_url(share_url)
+    forced_root_dir_file_id = str(root_dir_file_id or "").strip()
+    timeout = aiohttp.ClientTimeout(total=20)
+    no_cache = str(_now_ms())
+    attempts: List[Dict[str, object]] = []
+    referer_url = f"https://cloud.189.cn/t/{share_code}"
+    if pwd:
+        referer_url = referer_url + "?" + urlencode({"pwd": pwd})
+
+    async with _create_session(timeout=timeout) as session:
+        share_id = ""
+        root_file_id = ""
+        is_folder = False
+        info_payload: Dict[str, object] = {}
+        check_payload: Dict[str, object] = {}
+        last_share_error = ""
+
+        def _apply_info_payload(payload: Dict[str, object]) -> str:
+            """把分享信息 payload 提取到上下文。"""
+            nonlocal share_id, root_file_id, is_folder, info_payload
+            if not isinstance(payload, dict):
+                return ""
+
+            if not info_payload:
+                info_payload = payload
+
+            payload_share_id = _get_json_value(payload, "shareId", "shareID", "shareid")
+            if payload_share_id:
+                share_id = payload_share_id
+
+            payload_file_id = _get_json_value(payload, "fileId", "fileID", "fileid")
+            if payload_file_id and not root_file_id:
+                root_file_id = payload_file_id
+
+            folder_value = _get_json_value(payload, "isFolder")
+            if folder_value:
+                is_folder = str(folder_value).lower() in {"1", "true"}
+
+            return payload_share_id
+
+        # 0) 先对齐 Gamebox：优先 checkAccessCode，再走 getShareInfoByCodeV2。
+        if pwd and not share_id:
+            check_params_primary = {"noCache": no_cache, "shareCode": share_code, "accessCode": pwd}
+            for profile in _SHARE_CHECK_PROFILES:
+                try:
+                    payload, meta = await _request_share_profile(
+                        session,
+                        cookie=cookie,
+                        profile=profile,
+                        query_params=check_params_primary,
+                        form_params=check_params_primary if profile.use_form else None,
+                        referer_url=referer_url,
+                        allow_redirects=True,
+                    )
+                    check_payload = payload
+                    checked_share_id = _get_json_value(payload, "shareId", "shareID", "shareid")
+                    if checked_share_id:
+                        share_id = checked_share_id
+                    detail = _extract_api_error(payload)
+                    ok = bool(checked_share_id)
+                    _append_attempt(
+                        attempts,
+                        step="check_access_code_primary",
+                        endpoint=profile.endpoint,
+                        ok=ok,
+                        message=detail or ("未返回shareId" if not ok else ""),
+                        share_id=checked_share_id,
+                        host=str(meta.get("host", "")),
+                        method=str(meta.get("method", "")),
+                        profile=str(meta.get("profile", "")),
+                        status=_as_optional_int(meta.get("status")),
+                        body_type=str(meta.get("body_type", "")),
+                        body_preview=str(meta.get("body_preview", "")),
+                    )
+                    if ok and root_file_id:
+                        break
+                    last_share_error = detail or "未返回shareId"
+                except TianyiApiError as exc:
+                    diag = exc.diagnostics if isinstance(exc.diagnostics, dict) else {}
+                    _append_attempt(
+                        attempts,
+                        step="check_access_code_primary",
+                        endpoint=str(diag.get("endpoint", profile.endpoint)),
+                        ok=False,
+                        message=str(exc),
+                        host=str(diag.get("host", profile.host)),
+                        method=str(diag.get("method", profile.method)),
+                        profile=str(diag.get("profile", profile.name)),
+                        status=_as_optional_int(diag.get("status")),
+                        body_type=str(diag.get("body_type", "")),
+                        body_preview=str(diag.get("body_preview", "")),
+                    )
+                    last_share_error = str(exc)
+
+                if share_id:
+                    break
+
+        # 1) 主链路：按请求画像获取 getShareInfoByCodeV2。
+        info_param_sets: List[Tuple[str, Dict[str, str]]] = []
+        if pwd:
+            info_param_sets.append(
+                (
+                    "info_with_access_code",
+                    {"noCache": no_cache, "shareCode": share_code, "accessCode": pwd},
+                )
+            )
+        info_param_sets.append(
+            (
+                "info_without_access_code",
+                {"noCache": no_cache, "shareCode": share_code},
+            )
+        )
+
+        for step_name, req_params in info_param_sets:
+            if share_id and root_file_id:
+                break
+            for profile in _SHARE_INFO_PROFILES:
+                try:
+                    payload, meta = await _request_share_profile(
+                        session,
+                        cookie=cookie,
+                        profile=profile,
+                        query_params=req_params,
+                        form_params=req_params if profile.use_form else None,
+                        referer_url=referer_url,
+                        allow_redirects=True,
+                    )
+                    payload_share_id = _apply_info_payload(payload)
+                    detail = _extract_api_error(payload)
+                    ok = bool(payload_share_id)
+                    _append_attempt(
+                        attempts,
+                        step=step_name,
+                        endpoint=profile.endpoint,
+                        ok=ok,
+                        message=detail or ("未返回shareId" if not ok else ""),
+                        share_id=payload_share_id,
+                        host=str(meta.get("host", "")),
+                        method=str(meta.get("method", "")),
+                        profile=str(meta.get("profile", "")),
+                        status=_as_optional_int(meta.get("status")),
+                        body_type=str(meta.get("body_type", "")),
+                        body_preview=str(meta.get("body_preview", "")),
+                    )
+                    if ok:
+                        break
+                    last_share_error = detail or "未返回shareId"
+                except TianyiApiError as exc:
+                    diag = exc.diagnostics if isinstance(exc.diagnostics, dict) else {}
+                    _append_attempt(
+                        attempts,
+                        step=step_name,
+                        endpoint=str(diag.get("endpoint", profile.endpoint)),
+                        ok=False,
+                        message=str(exc),
+                        host=str(diag.get("host", profile.host)),
+                        method=str(diag.get("method", profile.method)),
+                        profile=str(diag.get("profile", profile.name)),
+                        status=_as_optional_int(diag.get("status")),
+                        body_type=str(diag.get("body_type", "")),
+                        body_preview=str(diag.get("body_preview", "")),
+                    )
+                    last_share_error = str(exc)
+
+                if share_id and root_file_id:
+                    break
+
+        # 2) HTML 兜底：从分享落地页提取 shareId。
+        if not share_id:
+            try:
+                html_share_id = await _fetch_share_id_from_share_page(
+                    session,
+                    share_code=share_code,
+                    pwd=pwd,
+                    cookie=cookie,
+                )
+                share_id = html_share_id
+                if not root_file_id:
+                    root_file_id = html_share_id
+                if not info_payload:
+                    is_folder = True
+                _append_attempt(
+                    attempts,
+                    step="share_page_html",
+                    endpoint=f"/t/{share_code}",
+                    ok=True,
+                    share_id=html_share_id,
+                    host="cloud.189.cn",
+                    method="GET",
+                    profile="share_page_html",
+                )
+            except TianyiApiError as exc:
+                _append_attempt(
+                    attempts,
+                    step="share_page_html",
+                    endpoint=f"/t/{share_code}",
+                    ok=False,
+                    message=str(exc),
+                    host="cloud.189.cn",
+                    method="GET",
+                    profile="share_page_html",
+                )
+                last_share_error = str(exc)
+
+        # 3) checkAccessCode 辅助链路：按请求画像重试。
+        if not share_id:
+            check_params = {"noCache": no_cache, "shareCode": share_code, "accessCode": pwd}
+            for profile in _SHARE_CHECK_PROFILES:
+                try:
+                    payload, meta = await _request_share_profile(
+                        session,
+                        cookie=cookie,
+                        profile=profile,
+                        query_params=check_params,
+                        form_params=check_params if profile.use_form else None,
+                        referer_url=referer_url,
+                        allow_redirects=True,
+                    )
+                    check_payload = payload
+                    checked_share_id = _get_json_value(payload, "shareId", "shareID", "shareid")
+                    if checked_share_id:
+                        share_id = checked_share_id
+                        if not root_file_id:
+                            root_file_id = checked_share_id
+                    detail = _extract_api_error(payload)
+                    ok = bool(checked_share_id)
+                    _append_attempt(
+                        attempts,
+                        step="check_access_code_aux",
+                        endpoint=profile.endpoint,
+                        ok=ok,
+                        message=detail or ("未返回shareId" if not ok else ""),
+                        share_id=checked_share_id,
+                        host=str(meta.get("host", "")),
+                        method=str(meta.get("method", "")),
+                        profile=str(meta.get("profile", "")),
+                        status=_as_optional_int(meta.get("status")),
+                        body_type=str(meta.get("body_type", "")),
+                        body_preview=str(meta.get("body_preview", "")),
+                    )
+                    if ok:
+                        break
+                    last_share_error = detail or "未返回shareId"
+                except TianyiApiError as exc:
+                    diag = exc.diagnostics if isinstance(exc.diagnostics, dict) else {}
+                    _append_attempt(
+                        attempts,
+                        step="check_access_code_aux",
+                        endpoint=str(diag.get("endpoint", profile.endpoint)),
+                        ok=False,
+                        message=str(exc),
+                        host=str(diag.get("host", profile.host)),
+                        method=str(diag.get("method", profile.method)),
+                        profile=str(diag.get("profile", profile.name)),
+                        status=_as_optional_int(diag.get("status")),
+                        body_type=str(diag.get("body_type", "")),
+                        body_preview=str(diag.get("body_preview", "")),
+                    )
+                    last_share_error = str(exc)
+
+        if not share_id:
+            js_error = ""
+            try:
+                js_resolved = await _resolve_share_via_js(share_url, cookie)
+                _append_attempt(
+                    attempts,
+                    step="js_fallback",
+                    endpoint="/backend/tianyi_share_resolver.js",
+                    ok=True,
+                    share_id=js_resolved.share_id,
+                    host="local_js_resolver",
+                    method="NODE",
+                    profile="gamebox_like_js",
+                )
+                return js_resolved
+            except TianyiApiError as exc:
+                js_error = str(exc)
+                _append_attempt(
+                    attempts,
+                    step="js_fallback",
+                    endpoint="/backend/tianyi_share_resolver.js",
+                    ok=False,
+                    message=js_error,
+                    host="local_js_resolver",
+                    method="NODE",
+                    profile="gamebox_like_js",
+                )
+
+            detail = _extract_api_error(check_payload) or _extract_api_error(info_payload)
+            share_blocked = _is_share_audit_not_pass(check_payload) or _is_share_audit_not_pass(info_payload)
+            blocked_code = ""
+            blocked_message = ""
+            if share_blocked:
+                blocked_code, blocked_message = _extract_api_error_parts(check_payload if _is_share_audit_not_pass(check_payload) else info_payload)
+            if not blocked_code:
+                blocked_code, blocked_message = _extract_share_audit_not_pass_from_attempts(attempts)
+                if blocked_code:
+                    share_blocked = True
+
+            if share_blocked:
+                message = "分享解析失败：该资源分享已被天翼云盘审核拦截"
+                if blocked_code:
+                    message = f"{message}（{blocked_code}）"
+                message = f"{message}，当前无法继续下载"
+            else:
+                message = "分享解析失败：未获取shareId"
+                if detail:
+                    message = f"{message}（{detail}）"
+                elif last_share_error:
+                    message = f"{message}（{last_share_error}）"
+                elif js_error:
+                    message = f"{message}（JS兜底失败: {js_error}）"
+            raise TianyiApiError(
+                message,
+                diagnostics={
+                    "share_code": share_code,
+                    "share_url": share_url,
+                    "attempts": attempts,
+                    "share_blocked": share_blocked,
+                    "share_error_code": blocked_code,
+                    "share_error_message": blocked_message,
+                },
+            )
+
+        if not root_file_id:
+            root_file_id = share_id
+        if not info_payload and share_id:
+            is_folder = True
+
+        params = {
+            "noCache": str(no_cache),
+            "shareId": share_id,
+            "shareMode": "1",
+            "iconOption": "5",
+            "pageNum": "1",
+            "pageSize": "60",
+        }
+        if forced_root_dir_file_id:
+            is_folder = True
+
+        if is_folder:
+            # 对齐 GameBox：目录分享优先用 shareId 作为根目录 ID（避免 fileId 解析不稳定导致只返回部分分卷）。
+            list_root = forced_root_dir_file_id or share_id
+            params.update(
+                {
+                    "fileId": list_root,
+                    "shareDirFileId": list_root,
+                    "isFolder": "true",
+                    "orderBy": "lastOpTime",
+                    "descending": "true",
+                }
+            )
+        else:
+            params.update({"fileId": root_file_id, "isFolder": "false"})
+
+        # 无提取码分享也保留 accessCode 参数，兼容部分接口行为。
+        params["accessCode"] = pwd
+
+        preferred_list_profile: Optional[ShareRequestProfile] = None
+
+        def _list_payload_row_count(payload: Dict[str, object]) -> int:
+            file_list_ao = _find_nested_value(payload, "fileListAO")
+            if isinstance(file_list_ao, dict):
+                total = 0
+                for key in ("fileList", "folderList"):
+                    candidate = file_list_ao.get(key)
+                    if isinstance(candidate, list):
+                        total += sum(1 for row in candidate if isinstance(row, dict))
+                if total > 0:
+                    return total
+            nested = _find_nested_value(payload, "fileList", "files", "rows", "list")
+            if isinstance(nested, list):
+                return sum(1 for row in nested if isinstance(row, dict))
+            return 0
+
+        def _list_payload_total_count(payload: Dict[str, object]) -> int:
+            file_list_ao = _find_nested_value(payload, "fileListAO")
+            if isinstance(file_list_ao, dict):
+                for key in ("count", "totalCount", "recordCount", "total", "fileCount"):
+                    parsed = _parse_int(file_list_ao.get(key), 0)
+                    if parsed > 0:
+                        return parsed
+            for key in ("totalCount", "recordCount", "count", "total", "fileCount"):
+                parsed = _parse_int(_find_nested_value(payload, key), 0)
+                if parsed > 0:
+                    return parsed
+            return 0
+
+        async def _request_list_payload(
+            list_params: Dict[str, str],
+            *,
+            step_name: str,
+            probe_all: bool = False,
+        ) -> Dict[str, object]:
+            nonlocal preferred_list_profile
+            last_error: Optional[TianyiApiError] = None
+            last_message = "listShareDir 请求失败"
+            successes: List[Tuple[int, int, ShareRequestProfile, Dict[str, object]]] = []
+
+            ordered_profiles: List[ShareRequestProfile] = []
+            if preferred_list_profile is not None:
+                ordered_profiles.append(preferred_list_profile)
+            for profile in _SHARE_LIST_PROFILES:
+                if preferred_list_profile is not None and profile is preferred_list_profile:
+                    continue
+                ordered_profiles.append(profile)
+
+            for profile in ordered_profiles:
+                try:
+                    payload, meta = await _request_share_profile(
+                        session,
+                        cookie=cookie,
+                        profile=profile,
+                        query_params=list_params,
+                        form_params=list_params if profile.use_form else None,
+                        referer_url=referer_url,
+                        allow_redirects=True,
+                    )
+                    detail = _extract_api_error(payload)
+                    ok = _is_success(payload)
+                    row_count = _list_payload_row_count(payload) if ok else 0
+                    total_count = _list_payload_total_count(payload) if ok else 0
+                    _append_attempt(
+                        attempts,
+                        step=step_name,
+                        endpoint=profile.endpoint,
+                        ok=ok,
+                        message=detail or ("响应未标记成功" if not ok else ""),
+                        share_id=share_id,
+                        host=str(meta.get("host", "")),
+                        method=str(meta.get("method", "")),
+                        profile=str(meta.get("profile", "")),
+                        status=_as_optional_int(meta.get("status")),
+                        body_type=str(meta.get("body_type", "")),
+                        body_preview=str(meta.get("body_preview", "")),
+                    )
+                    if ok:
+                        successes.append((row_count, total_count, profile, payload))
+                        # 命中偏好 profile 时，如果结果已经足够完整，直接返回，避免额外探测。
+                        if preferred_list_profile is not None and profile is preferred_list_profile and not probe_all:
+                            if total_count > 0 and row_count >= total_count:
+                                return payload
+                            if row_count >= 6:
+                                return payload
+                            # 行数太少时继续尝试其他 profile，防止“只拿到部分分卷”。
+                    if not ok:
+                        last_message = detail or "响应未标记成功"
+                except TianyiApiError as exc:
+                    diag = exc.diagnostics if isinstance(exc.diagnostics, dict) else {}
+                    _append_attempt(
+                        attempts,
+                        step=step_name,
+                        endpoint=str(diag.get("endpoint", profile.endpoint)),
+                        ok=False,
+                        message=str(exc),
+                        share_id=share_id,
+                        host=str(diag.get("host", profile.host)),
+                        method=str(diag.get("method", profile.method)),
+                        profile=str(diag.get("profile", profile.name)),
+                        status=_as_optional_int(diag.get("status")),
+                        body_type=str(diag.get("body_type", "")),
+                        body_preview=str(diag.get("body_preview", "")),
+                    )
+                    last_error = exc
+                    last_message = str(exc)
+
+                if successes and not probe_all and preferred_list_profile is None:
+                    # 首次成功时允许继续探测一次，找更完整的响应（最多 3 个 profile）。
+                    continue
+
+            # 选择文件行数最多的结果作为“最佳” payload，并锁定后续分页使用。
+            if successes:
+                successes.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                best = successes[0]
+                preferred_list_profile = best[2]
+                return best[3]
+
+            if last_error is not None:
+                raise TianyiApiError(last_message, diagnostics={"attempts": attempts}) from last_error
+            raise TianyiApiError(last_message, diagnostics={"attempts": attempts})
+
+        js_list_error = ""
+        try:
+            list_payload = await _request_list_payload(params, step_name="list_share_dir")
+        except TianyiApiError as first_error:
+            # 文件夹场景下，部分分享需要使用 root_file_id 作为目录参数重试。
+            if is_folder and root_file_id and root_file_id != params.get("fileId"):
+                retry_params = dict(params)
+                retry_params["fileId"] = root_file_id
+                retry_params["shareDirFileId"] = root_file_id
+                try:
+                    list_payload = await _request_list_payload(retry_params, step_name="list_share_dir_retry_root")
+                except TianyiApiError as second_error:
+                    try:
+                        js_resolved = await _resolve_share_via_js(share_url, cookie)
+                        _append_attempt(
+                            attempts,
+                            step="js_fallback_on_list_error",
+                            endpoint="/backend/tianyi_share_resolver.js",
+                            ok=True,
+                            share_id=js_resolved.share_id,
+                            host="local_js_resolver",
+                            method="NODE",
+                            profile="gamebox_like_js",
+                            message=f"python_list_failed: {second_error}",
+                        )
+                        return js_resolved
+                    except TianyiApiError as js_exc:
+                        js_list_error = str(js_exc)
+                        _append_attempt(
+                            attempts,
+                            step="js_fallback_on_list_error",
+                            endpoint="/backend/tianyi_share_resolver.js",
+                            ok=False,
+                            host="local_js_resolver",
+                            method="NODE",
+                            profile="gamebox_like_js",
+                            message=js_list_error,
+                        )
+
+                    if not pwd:
+                        raise TianyiApiError(
+                            "解析失败：该分享可能需要提取码，请补充 ?pwd= 后重试"
+                            + f"（{first_error}; {second_error}"
+                            + (f"; JS兜底失败: {js_list_error}" if js_list_error else "")
+                            + "）",
+                            diagnostics={"share_code": share_code, "share_url": share_url, "attempts": attempts},
+                        ) from second_error
+                    raise TianyiApiError(
+                        str(second_error) + (f"（JS兜底失败: {js_list_error}）" if js_list_error else ""),
+                        diagnostics={"share_code": share_code, "share_url": share_url, "attempts": attempts},
+                    ) from second_error
+            else:
+                try:
+                    js_resolved = await _resolve_share_via_js(share_url, cookie)
+                    _append_attempt(
+                        attempts,
+                        step="js_fallback_on_list_error",
+                        endpoint="/backend/tianyi_share_resolver.js",
+                        ok=True,
+                        share_id=js_resolved.share_id,
+                        host="local_js_resolver",
+                        method="NODE",
+                        profile="gamebox_like_js",
+                        message=f"python_list_failed: {first_error}",
+                    )
+                    return js_resolved
+                except TianyiApiError as js_exc:
+                    js_list_error = str(js_exc)
+                    _append_attempt(
+                        attempts,
+                        step="js_fallback_on_list_error",
+                        endpoint="/backend/tianyi_share_resolver.js",
+                        ok=False,
+                        host="local_js_resolver",
+                        method="NODE",
+                        profile="gamebox_like_js",
+                        message=js_list_error,
+                    )
+
+                if not pwd:
+                    raise TianyiApiError(
+                        "解析失败：该分享可能需要提取码，请补充 ?pwd= 后重试"
+                        + f"（{first_error}"
+                        + (f"; JS兜底失败: {js_list_error}" if js_list_error else "")
+                        + "）",
+                        diagnostics={"share_code": share_code, "share_url": share_url, "attempts": attempts},
+                    ) from first_error
+                raise TianyiApiError(
+                    str(first_error) + (f"（JS兜底失败: {js_list_error}）" if js_list_error else ""),
+                    diagnostics={"share_code": share_code, "share_url": share_url, "attempts": attempts},
+                ) from first_error
+
+        # 目录分享：即使 listShareDir 成功，也可能因为根目录参数差异返回的文件数不同（尤其是分卷压缩包）。
+        # 当 shareId-root 的结果明显偏少时，尝试用 root_file_id 再拉一次，并选择文件行数更多的结果。
+        if is_folder and root_file_id and root_file_id != params.get("fileId"):
+            try:
+                current_rows = _list_payload_row_count(list_payload)
+                current_total = _list_payload_total_count(list_payload)
+                should_probe_alt = bool(current_rows <= 2 or (current_total > 0 and current_rows < current_total))
+                if should_probe_alt:
+                    alt_params = dict(params)
+                    alt_params["fileId"] = root_file_id
+                    alt_params["shareDirFileId"] = root_file_id
+                    alt_params["noCache"] = str(_now_ms())
+                    alt_payload = await _request_list_payload(
+                        alt_params,
+                        step_name="list_share_dir_probe_root_file_id",
+                        probe_all=True,
+                    )
+                    alt_rows = _list_payload_row_count(alt_payload)
+                    alt_total = _list_payload_total_count(alt_payload)
+                    if (alt_rows, alt_total) > (current_rows, current_total):
+                        params = alt_params
+                        list_payload = alt_payload
+            except Exception:
+                pass
+
+        def _extract_rows(payload: Dict[str, object]) -> List[Dict[str, object]]:
+            file_list_ao = _find_nested_value(payload, "fileListAO")
+            if isinstance(file_list_ao, dict):
+                merged_rows: List[Dict[str, object]] = []
+                seen_row_ids: set[str] = set()
+                for key in ("folderList", "fileList"):
+                    candidate = file_list_ao.get(key)
+                    if not isinstance(candidate, list):
+                        continue
+                    force_folder = key == "folderList"
+                    for row in candidate:
+                        if not isinstance(row, dict):
+                            continue
+                        if force_folder:
+                            row = dict(row)
+                            row["isFolder"] = True
+                        row_id = str(_get_json_value(row, "id", "fileId") or "").strip()
+                        if row_id and row_id in seen_row_ids:
+                            continue
+                        if row_id:
+                            seen_row_ids.add(row_id)
+                        merged_rows.append(row)
+                if merged_rows:
+                    return merged_rows
+            nested = _find_nested_value(payload, "fileList", "files", "rows", "list")
+            if isinstance(nested, list):
+                return [row for row in nested if isinstance(row, dict)]
+            return []
+
+        def _extract_total_count(payload: Dict[str, object]) -> int:
+            file_list_ao = _find_nested_value(payload, "fileListAO")
+            if isinstance(file_list_ao, dict):
+                for key in ("count", "totalCount", "recordCount", "total", "fileCount"):
+                    parsed = _parse_int(file_list_ao.get(key), 0)
+                    if parsed > 0:
+                        return parsed
+            for key in ("totalCount", "recordCount", "count", "total", "fileCount"):
+                parsed = _parse_int(_find_nested_value(payload, key), 0)
+                if parsed > 0:
+                    return parsed
+            return 0
+
+        def _row_file_id(row: Dict[str, object]) -> str:
+            return str(_get_json_value(row, "id", "fileId") or "").strip()
+
+        def _row_name(row: Dict[str, object]) -> str:
+            return str(_get_json_value(row, "name", "fileName") or "").strip()
+
+        def _row_is_folder(row: Dict[str, object]) -> bool:
+            return str(row.get("isFolder", "")).strip().lower() in {"1", "true"}
+
+        def _normalize_relpath(value: str) -> str:
+            parts = [part.strip() for part in str(value or "").replace("\\", "/").split("/") if part and part not in {".", ".."}]
+            return "/".join(parts)
+
+        def _annotate_row_relpath(row: Dict[str, object], parent_relpath: str = "") -> Dict[str, object]:
+            file_name = _row_name(row)
+            relpath = _normalize_relpath(f"{parent_relpath}/{file_name}" if parent_relpath else file_name)
+            if relpath:
+                row["_freedeck_relpath"] = relpath
+                row["_freedeck_folder_path"] = _normalize_relpath(os.path.dirname(relpath))
+            return row
+
+        def _row_relpath(row: Dict[str, object]) -> str:
+            existing = _normalize_relpath(str(row.get("_freedeck_relpath", "") or ""))
+            if existing:
+                return existing
+            return _normalize_relpath(_row_name(row))
+
+        def _merge_unique_rows(
+            *,
+            target: List[Dict[str, object]],
+            incoming: List[Dict[str, object]],
+            seen: set,
+        ) -> int:
+            added = 0
+            for row in incoming:
+                if not isinstance(row, dict):
+                    continue
+                file_id = _row_file_id(row)
+                if not file_id or file_id in seen:
+                    continue
+                seen.add(file_id)
+                _annotate_row_relpath(row)
+                target.append(row)
+                added += 1
+            return added
+
+        async def _collect_rows_for_payload(
+            *,
+            first_payload: Dict[str, object],
+            base_params: Dict[str, str],
+            step_prefix: str,
+        ) -> List[Dict[str, object]]:
+            collected: List[Dict[str, object]] = []
+            seen: set = set()
+
+            page_num = max(1, _parse_int(base_params.get("pageNum"), 1))
+            max_pages = 200
+            consecutive_no_new = 0
+
+            current_payload = first_payload
+            total_count = _extract_total_count(first_payload)
+            first_page_rows = _extract_rows(first_payload)
+
+            folder_flag = str(base_params.get("isFolder", "")).strip().lower() in {"1", "true"}
+            # 某些天翼目录分享在第一页就会返回完整文件列表，但仍然标记为 folder。
+            # 这类分享继续翻页会直接报 FileNotFound，导致本来可用的总分享被误判失败。
+            should_paginate_local = bool(
+                (total_count > 0 and len(first_page_rows) < total_count)
+                or (folder_flag and total_count <= 0)
+            )
+            if not should_paginate_local:
+                _merge_unique_rows(target=collected, incoming=first_page_rows, seen=seen)
+                return collected
+
+            while True:
+                page_rows = _extract_rows(current_payload)
+                if total_count <= 0:
+                    total_count = _extract_total_count(current_payload)
+
+                new_added = _merge_unique_rows(target=collected, incoming=page_rows, seen=seen)
+
+                if not page_rows:
+                    break
+                if total_count > 0 and len(seen) >= total_count:
+                    break
+                if new_added == 0:
+                    consecutive_no_new += 1
+                    if consecutive_no_new >= 2:
+                        break
+                else:
+                    consecutive_no_new = 0
+
+                page_num += 1
+                if page_num > max_pages:
+                    break
+                next_params = dict(base_params)
+                next_params["pageNum"] = str(page_num)
+                next_params["noCache"] = str(_now_ms())
+                current_payload = await _request_list_payload(
+                    next_params,
+                    step_name=f"{step_prefix}_page_{page_num}",
+                    probe_all=False,
+                )
+
+            return collected
+
+        rows: List[Dict[str, object]] = []
+        first_rows = _extract_rows(list_payload)
+        first_total = _extract_total_count(list_payload)
+
+        # 兼容：部分分享会错误标记 isFolder=false，导致只拿到部分文件（尤其是分卷压缩包）。
+        # 当结果很少或包含文件夹条目时，尝试强制按文件夹方式重新拉取。
+        if not is_folder:
+            looks_like_folder = False
+            placeholder_root_id = ""
+            try:
+                looks_like_folder = any(
+                    str((row or {}).get("isFolder", "")).strip().lower() in {"1", "true"} for row in first_rows
+                )
+                if len(first_rows) == 1:
+                    only_row = first_rows[0] if isinstance(first_rows[0], dict) else {}
+                    only_row_id = _get_json_value(only_row, "id", "fileId")
+                    only_row_name = _get_json_value(only_row, "name", "fileName")
+                    only_row_size = _parse_int(only_row.get("size", only_row.get("fileSize", 0)), 0)
+                    if only_row_id and only_row_name and only_row_size <= 0:
+                        placeholder_root_id = str(only_row_id or "").strip()
+            except Exception:
+                looks_like_folder = False
+
+            should_force_folder = bool(looks_like_folder or (len(first_rows) <= 2 and bool(root_file_id)))
+            if should_force_folder:
+                best_payload = None
+                best_params = None
+                best_rows = list(first_rows)
+                best_total = first_total
+                candidate_roots: List[str] = []
+                for candidate_root in (placeholder_root_id, root_file_id, share_id, params.get("fileId")):
+                    normalized_candidate = str(candidate_root or "").strip()
+                    if normalized_candidate and normalized_candidate not in candidate_roots:
+                        candidate_roots.append(normalized_candidate)
+
+                for index, folder_root in enumerate(candidate_roots):
+                    folder_params = dict(params)
+                    folder_params.update(
+                        {
+                            "fileId": folder_root,
+                            "shareDirFileId": folder_root,
+                            "isFolder": "true",
+                            "orderBy": "lastOpTime",
+                            "descending": "true",
+                            "pageNum": "1",
+                            "pageSize": "60",
+                            "noCache": str(_now_ms()),
+                        }
+                    )
+                    try:
+                        folder_payload = await _request_list_payload(
+                            folder_params,
+                            step_name=f"list_share_dir_force_folder_{index + 1}",
+                            probe_all=True,
+                        )
+                    except TianyiApiError:
+                        continue
+
+                    folder_rows = _extract_rows(folder_payload)
+                    folder_total = _extract_total_count(folder_payload)
+                    if (len(folder_rows), folder_total) > (len(best_rows), best_total):
+                        best_payload = folder_payload
+                        best_params = folder_params
+                        best_rows = folder_rows
+                        best_total = folder_total
+
+                try:
+                    if best_payload is not None and len(best_rows) > len(first_rows):
+                        is_folder = True
+                        params = best_params or params
+                        list_payload = best_payload
+                        first_rows = best_rows
+                        first_total = best_total
+                except Exception:
+                    pass
+
+        should_paginate = bool(is_folder or (first_total > 0 and len(first_rows) < first_total))
+        if should_paginate:
+            # 目录分享/多文件分享都可能存在分页；必须拉取完整分页，否则分卷压缩包会出现“需要点多次才凑齐分卷”的问题。
+            page_num = max(1, _parse_int(params.get("pageNum"), 1))
+            max_pages = 200
+            seen_file_ids: set = set()
+            total_count = first_total
+            consecutive_no_new = 0
+            current_payload = list_payload
+
+            while True:
+                page_rows = _extract_rows(current_payload)
+                if total_count <= 0:
+                    total_count = _extract_total_count(current_payload)
+
+                new_added = 0
+                for row in page_rows:
+                    file_id = _get_json_value(row, "id", "fileId")
+                    if not file_id or file_id in seen_file_ids:
+                        continue
+                    seen_file_ids.add(file_id)
+                    _annotate_row_relpath(row)
+                    rows.append(row)
+                    new_added += 1
+
+                if not page_rows:
+                    break
+                if total_count > 0 and len(seen_file_ids) >= total_count:
+                    break
+                if new_added == 0:
+                    consecutive_no_new += 1
+                    if consecutive_no_new >= 2:
+                        break
+                else:
+                    consecutive_no_new = 0
+
+                page_num += 1
+                if page_num > max_pages:
+                    break
+                next_params = dict(params)
+                next_params["pageNum"] = str(page_num)
+                next_params["noCache"] = str(_now_ms())
+                try:
+                    current_payload = await _request_list_payload(
+                        next_params,
+                        step_name=f"list_share_dir_page_{page_num}",
+                    )
+                except TianyiApiError as page_error:
+                    try:
+                        js_resolved = await _resolve_share_via_js(share_url, cookie)
+                        _append_attempt(
+                            attempts,
+                            step="js_fallback_on_list_pagination_error",
+                            endpoint="/backend/tianyi_share_resolver.js",
+                            ok=True,
+                            share_id=js_resolved.share_id,
+                            host="local_js_resolver",
+                            method="NODE",
+                            profile="gamebox_like_js",
+                            message=f"python_list_page_failed: {page_error}",
+                        )
+                        return js_resolved
+                    except TianyiApiError as js_exc:
+                        js_list_error = str(js_exc)
+                        _append_attempt(
+                            attempts,
+                            step="js_fallback_on_list_pagination_error",
+                            endpoint="/backend/tianyi_share_resolver.js",
+                            ok=False,
+                            host="local_js_resolver",
+                            method="NODE",
+                            profile="gamebox_like_js",
+                            message=js_list_error,
+                        )
+                    raise
+        else:
+            rows = first_rows
+
+        for row in list(rows):
+            if isinstance(row, dict):
+                _annotate_row_relpath(row)
+
+        # 进一步兜底：部分分享的 listShareDir 返回不稳定（同一分享多次请求返回的文件数不同）。
+        # 这里对“小目录”做 1~2 次重拉取并按 fileId 合并，避免用户需要手动点多次才凑齐分卷。
+        seen_ids: set = set()
+        for row in list(rows):
+            if not isinstance(row, dict):
+                continue
+            fid = _row_file_id(row)
+            if fid:
+                seen_ids.add(fid)
+
+        try:
+            folder_like = bool(is_folder) or any(_row_is_folder(row) for row in rows if isinstance(row, dict))
+        except Exception:
+            folder_like = bool(is_folder)
+
+        if folder_like and rows and len(rows) <= 40:
+            for attempt in range(1, 3):
+                relist_params = dict(params)
+                relist_params["noCache"] = str(_now_ms())
+                relist_params["pageNum"] = "1"
+                try:
+                    relist_payload = await _request_list_payload(
+                        relist_params,
+                        step_name=f"list_share_dir_relist_{attempt}",
+                        probe_all=True,
+                    )
+                    relist_rows = await _collect_rows_for_payload(
+                        first_payload=relist_payload,
+                        base_params=relist_params,
+                        step_prefix=f"list_share_dir_relist_{attempt}",
+                    )
+                    added = _merge_unique_rows(target=rows, incoming=relist_rows, seen=seen_ids)
+                    if added <= 0:
+                        break
+                except Exception:
+                    break
+
+        # 如果目录里包含子文件夹，但根目录没有足够的文件，递归拉取部分子目录内容。
+        try:
+            non_folder_count = sum(
+                1 for row in rows if isinstance(row, dict) and not _row_is_folder(row)
+            )
+        except Exception:
+            non_folder_count = 0
+
+        folder_ids: List[str] = []
+        folder_relpaths: Dict[str, str] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if not _row_is_folder(row):
+                continue
+            fid = _row_file_id(row)
+            if fid:
+                folder_ids.append(fid)
+                folder_relpaths[fid] = _row_relpath(row)
+
+        if folder_ids and non_folder_count <= 4:
+            visited_folders: set = set()
+            initial_folder_ids = list(folder_ids)
+            if len(initial_folder_ids) > 120:
+                initial_folder_ids = initial_folder_ids[:120]
+            queue: List[Tuple[str, int]] = [(fid, 1) for fid in initial_folder_ids]
+            max_depth = 3
+            max_folders = max(12, min(120, len(initial_folder_ids) + 12))
+            max_total_rows = max(800, min(6000, len(initial_folder_ids) * 80))
+
+            while queue and len(visited_folders) < max_folders and len(rows) < max_total_rows:
+                folder_id, depth = queue.pop(0)
+                if not folder_id or folder_id in visited_folders:
+                    continue
+                visited_folders.add(folder_id)
+                parent_relpath = _normalize_relpath(folder_relpaths.get(folder_id, ""))
+
+                folder_params = dict(params)
+                folder_params.update(
+                    {
+                        "fileId": folder_id,
+                        "shareDirFileId": folder_id,
+                        "isFolder": "true",
+                        "orderBy": "lastOpTime",
+                        "descending": "true",
+                        "pageNum": "1",
+                        "pageSize": "60",
+                        "noCache": str(_now_ms()),
+                    }
+                )
+                try:
+                    folder_payload = await _request_list_payload(
+                        folder_params,
+                        step_name=f"list_share_dir_sub_{depth}_{len(visited_folders)}",
+                        probe_all=False,
+                    )
+                    folder_rows = await _collect_rows_for_payload(
+                        first_payload=folder_payload,
+                        base_params=folder_params,
+                        step_prefix=f"list_share_dir_sub_{depth}_{len(visited_folders)}",
+                    )
+                except Exception:
+                    continue
+
+                for sub_row in folder_rows:
+                    if not isinstance(sub_row, dict):
+                        continue
+                    _annotate_row_relpath(sub_row, parent_relpath)
+
+                _merge_unique_rows(target=rows, incoming=folder_rows, seen=seen_ids)
+
+                if depth < max_depth:
+                    for sub_row in folder_rows:
+                        if not isinstance(sub_row, dict):
+                            continue
+                        if not _row_is_folder(sub_row):
+                            continue
+                        sub_id = _row_file_id(sub_row)
+                        if sub_id and sub_id not in visited_folders:
+                            folder_relpaths[sub_id] = _row_relpath(sub_row)
+                            queue.append((sub_id, depth + 1))
+
+        files: List[ResolvedFile] = []
+        for row in rows:
+            file_id = _get_json_value(row, "id", "fileId")
+            if not file_id:
+                continue
+            name = _get_json_value(row, "name", "fileName") or f"file-{file_id}"
+            size = _parse_int(row.get("size", row.get("fileSize", 0)), 0)
+            folder = str(row.get("isFolder", "")).lower() in {"1", "true"}
+            relpath = _row_relpath(row)
+            files.append(
+                ResolvedFile(
+                    file_id=file_id,
+                    name=str(name or "").strip(),
+                    size=size,
+                    is_folder=folder,
+                    path=relpath,
+                    folder_path=_normalize_relpath(os.path.dirname(relpath)),
+                )
+            )
+
+        if not files and root_file_id:
+            single_name = _get_json_value(info_payload, "name", "fileName") or "single-file"
+            files.append(
+                ResolvedFile(
+                    file_id=root_file_id,
+                    name=single_name,
+                    size=_parse_int(info_payload.get("size", info_payload.get("fileSize", 0)), 0),
+                    is_folder=False,
+                    path=_normalize_relpath(str(single_name or "")),
+                    folder_path="",
+                )
+            )
+
+    return ResolvedShare(share_code=share_code, share_id=share_id, pwd=pwd, files=files)
+
+
+async def fetch_access_token(cookie: str) -> str:
+    """通过 ssoH5 跳转链获取 accessToken。"""
+    timeout = aiohttp.ClientTimeout(total=20)
+    current = "https://api.cloud.189.cn/open/oauth2/ssoH5.action"
+
+    async with _create_session(timeout=timeout) as session:
+        for _ in range(12):
+            try:
+                async with session.get(
+                    current,
+                    headers=_headers(cookie),
+                    allow_redirects=False,
+                ) as resp:
+                    final_url = str(resp.url)
+                    token = _extract_access_token(final_url)
+                    if token:
+                        return token
+                    if resp.status in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("Location", "").strip()
+                        if not location:
+                            raise TianyiApiError("ssoH5 跳转缺少 Location")
+                        current = urljoin(final_url, location)
+                        token = _extract_access_token(current)
+                        if token:
+                            return token
+                        continue
+                    break
+            except aiohttp.ClientConnectorCertificateError as exc:
+                raise TianyiApiError(f"TLS证书校验失败: {exc}") from exc
+            except aiohttp.ClientSSLError as exc:
+                raise TianyiApiError(f"TLS连接失败: {exc}") from exc
+            except aiohttp.ClientError as exc:
+                raise TianyiApiError(f"网络请求失败: {exc}") from exc
+
+    raise TianyiApiError("获取 accessToken 失败，请重新登录后重试")
+
+
+def _extract_access_token(url: str) -> str:
+    """从 URL 查询参数提取 accessToken。"""
+    parsed = urlparse(url)
+    return (parse_qs(parsed.query or "").get("accessToken", [""])[0] or "").strip()
+
+
+async def fetch_download_url(
+    cookie: str,
+    access_token: str,
+    share_id: str,
+    file_id: str,
+) -> str:
+    """获取官方文件下载直链。"""
+    query = urlencode({"fileId": file_id, "dt": "1", "shareId": share_id})
+    url_candidates = [
+        "https://api.cloud.189.cn/open/file/getFileDownloadUrl.action?" + query,
+        "https://cloud.189.cn/api/open/file/getFileDownloadUrl.action?" + query,
+    ]
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    headers = _headers(cookie)
+    headers.update(
+        {
+            "Accesstoken": access_token,
+            "Sign-Type": "1",
+            "Accept": "application/json;charset=UTF-8",
+        }
+    )
+
+    async with _create_session(timeout=timeout) as session:
+        transient_statuses = {429, 500, 502, 503, 504}
+        last_error: Optional[BaseException] = None
+        payload: Optional[Dict[str, object]] = None
+
+        for attempt in range(1, 4):
+            for url in url_candidates:
+                timestamp = str(_now_ms())
+                sign_source = (
+                    f"AccessToken={access_token}&Timestamp={timestamp}&dt=1&fileId={file_id}&shareId={share_id}"
+                )
+                signature = hashlib.md5(sign_source.encode("utf-8")).hexdigest()
+                headers["Signature"] = signature
+                headers["Timestamp"] = timestamp
+
+                try:
+                    async with session.get(url, headers=headers, allow_redirects=False) as resp:
+                        raw_text = await resp.text()
+                        if resp.status >= 400:
+                            preview = raw_text[:280]
+                            if resp.status in transient_statuses:
+                                last_error = TianyiApiError(
+                                    f"直链请求失败 status={resp.status} body={preview}"
+                                )
+                                continue
+                            raise TianyiApiError(f"直链请求失败 status={resp.status} body={preview}")
+
+                        parsed = _normalize_json_payload(raw_text)
+                        if not isinstance(parsed, dict):
+                            raise TianyiApiError(
+                                f"直链响应格式异常 type={type(parsed).__name__}"
+                            )
+                        payload = parsed
+                        last_error = None
+                        break
+                except (aiohttp.ClientConnectorCertificateError, aiohttp.ClientSSLError) as exc:
+                    last_error = TianyiApiError(f"TLS连接失败: {exc}")
+                    continue
+                except aiohttp.ClientError as exc:
+                    last_error = TianyiApiError(f"网络请求失败: {exc}")
+                    continue
+                except TianyiApiError as exc:
+                    last_error = exc
+                    continue
+
+            if payload is not None:
+                break
+            if attempt < 3:
+                await asyncio.sleep(min(2.0, 0.4 * (2 ** (attempt - 1))))
+
+        if payload is None:
+            if last_error is not None:
+                raise TianyiApiError(str(last_error)) from last_error
+            raise TianyiApiError("直链请求失败：未知错误")
+
+    if not isinstance(payload, dict):
+        raise TianyiApiError("直链响应格式异常")
+
+    direct_url = _get_json_value(payload, "fileDownloadUrl", "downloadUrl", "url")
+    if not direct_url:
+        # 一些场景字段嵌套在 data 节点。
+        data = payload.get("data")
+        if isinstance(data, dict):
+            direct_url = _get_json_value(data, "fileDownloadUrl", "downloadUrl", "url")
+
+    if not direct_url:
+        raise TianyiApiError("未获取到可用直链，请检查登录态或分享权限")
+    return direct_url
+
+
+def _get_js_cloud_upload_path() -> str:
+    """定位 JS 云上传脚本路径。"""
+    candidates: List[Path] = []
+
+    plugin_dir = str(os.environ.get("DECKY_PLUGIN_DIR", "") or "").strip()
+    if plugin_dir:
+        for relative_path in _JS_CLOUD_UPLOAD_RELATIVE_PATHS:
+            candidates.append(Path(plugin_dir, *relative_path))
+
+    base_dir = Path(__file__).resolve().parents[2]
+    for relative_path in _JS_CLOUD_UPLOAD_RELATIVE_PATHS:
+        candidates.append(base_dir.joinpath(*relative_path))
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except Exception:
+            continue
+    return ""
+
+
+async def fetch_session_key(cookie: str, access_token: str = "") -> str:
+    """获取 sessionKey。
+
+    优先走网页端同款接口：
+    - GET /api/portal/v2/getUserBriefInfo.action
+    若该链路未返回 sessionKey，再回退到 getSessionForPC。
+    """
+
+    def _extract_session_key(payload: Dict[str, object]) -> str:
+        session_key = _get_json_value(payload, "sessionKey", "session_key")
+        if not session_key:
+            nested = _find_nested_value(payload, "sessionKey", "session_key")
+            if nested is not None:
+                session_key = str(nested or "").strip()
+        return session_key
+
+    attempts: List[Dict[str, object]] = []
+    user_brief_url = f"https://cloud.189.cn/api/portal/v2/getUserBriefInfo.action?noCache={_now_ms()}"
+
+    # 1) 官方网页同款：直接从 getUserBriefInfo 返回体取 sessionKey。
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with _create_session(timeout=timeout) as session:
+            payload = await _json_get(session, user_brief_url, cookie, allow_redirects=False)
+        if not _is_success(payload):
+            message = _extract_api_error(payload) or _short_text(json.dumps(payload, ensure_ascii=False), 320)
+            raise TianyiApiError(f"getUserBriefInfo 校验失败: {message}")
+        session_key = _extract_session_key(payload)
+        if session_key:
+            return session_key
+        message = _extract_api_error(payload) or _short_text(json.dumps(payload, ensure_ascii=False), 320)
+        raise TianyiApiError(f"getUserBriefInfo 未返回 sessionKey: {message}")
+    except TianyiApiError as exc:
+        attempts.append(
+            {
+                "source": "portal_v2_getUserBriefInfo",
+                "ok": False,
+                "message": str(exc),
+            }
+        )
+
+    # 2) 回退链路：兼容旧流程与参数组合差异。
+    token = str(access_token or "").strip()
+    if not token:
+        try:
+            token = await fetch_access_token(cookie)
+        except Exception as exc:
+            attempts.append(
+                {
+                    "source": "fetch_access_token",
+                    "ok": False,
+                    "message": str(exc),
+                }
+            )
+            raise TianyiApiError("获取 sessionKey 失败：accessToken 获取失败", diagnostics={"attempts": attempts}) from exc
+
+    request_profiles: Tuple[Dict[str, str], ...] = (
+        {
+            "name": "getSessionForPC_app600100422",
+            "appId": "600100422",
+            "clientType": "TELEPC",
+            "version": "6.2",
+            "channelId": "web_cloud.189.cn",
+        },
+        {
+            "name": "getSessionForPC_app8025431004",
+            "appId": "8025431004",
+            "clientType": "TELEPC",
+            "version": "6.2",
+            "channelId": "web_cloud.189.cn",
+        },
+    )
+    methods: Tuple[str, ...] = ("GET", "POST")
+    url = "https://api.cloud.189.cn/getSessionForPC.action"
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    try:
+        async with _create_session(timeout=timeout) as session:
+            for profile in request_profiles:
+                for method in methods:
+                    params = {
+                        "appId": profile["appId"],
+                        "clientType": profile["clientType"],
+                        "version": profile["version"],
+                        "channelId": profile["channelId"],
+                        "rand": str(_now_ms()),
+                        "accessToken": token,
+                    }
+                    try:
+                        if method == "GET":
+                            async with session.get(
+                                url,
+                                params=params,
+                                headers=_headers(cookie),
+                                allow_redirects=True,
+                            ) as resp:
+                                text = await resp.text()
+                        else:
+                            async with session.post(
+                                url,
+                                params=params,
+                                headers=_headers(cookie),
+                                allow_redirects=True,
+                            ) as resp:
+                                text = await resp.text()
+                        status = int(resp.status)
+                    except aiohttp.ClientConnectorCertificateError as exc:
+                        attempts.append(
+                            {
+                                "source": profile["name"],
+                                "method": method,
+                                "ok": False,
+                                "message": f"TLS证书校验失败: {exc}",
+                            }
+                        )
+                        continue
+                    except aiohttp.ClientSSLError as exc:
+                        attempts.append(
+                            {
+                                "source": profile["name"],
+                                "method": method,
+                                "ok": False,
+                                "message": f"TLS连接失败: {exc}",
+                            }
+                        )
+                        continue
+                    except aiohttp.ClientError as exc:
+                        attempts.append(
+                            {
+                                "source": profile["name"],
+                                "method": method,
+                                "ok": False,
+                                "message": f"网络请求失败: {exc}",
+                            }
+                        )
+                        continue
+
+                    if status >= 400:
+                        attempts.append(
+                            {
+                                "source": profile["name"],
+                                "method": method,
+                                "ok": False,
+                                "status": status,
+                                "message": _short_text(text, 320),
+                            }
+                        )
+                        continue
+
+                    payload = _normalize_json_payload(text)
+                    if not isinstance(payload, dict):
+                        attempts.append(
+                            {
+                                "source": profile["name"],
+                                "method": method,
+                                "ok": False,
+                                "status": status,
+                                "message": "响应格式异常",
+                            }
+                        )
+                        continue
+
+                    session_key = _extract_session_key(payload)
+                    if session_key:
+                        return session_key
+
+                    message = _extract_api_error(payload) or _short_text(json.dumps(payload, ensure_ascii=False), 320)
+                    attempts.append(
+                        {
+                            "source": profile["name"],
+                            "method": method,
+                            "ok": False,
+                            "status": status,
+                            "message": message,
+                        }
+                    )
+    except aiohttp.ClientConnectorCertificateError as exc:
+        raise TianyiApiError(f"TLS证书校验失败: {exc}", diagnostics={"attempts": attempts}) from exc
+    except aiohttp.ClientSSLError as exc:
+        raise TianyiApiError(f"TLS连接失败: {exc}", diagnostics={"attempts": attempts}) from exc
+    except aiohttp.ClientError as exc:
+        raise TianyiApiError(f"网络请求失败: {exc}", diagnostics={"attempts": attempts}) from exc
+
+    raise TianyiApiError("未获取到 sessionKey，请重新登录后重试", diagnostics={"attempts": attempts})
+
+
+async def _invoke_cloud_helper_via_js(
+    *,
+    action: str,
+    payload: Dict[str, object],
+    timeout_seconds: float = 360.0,
+) -> Dict[str, object]:
+    """调用 JS 云盘脚本执行指定动作。"""
+    script_path = _get_js_cloud_upload_path()
+    if not script_path:
+        raise TianyiApiError("JS 云上传脚本不存在")
+
+    normalized_payload: Dict[str, object] = {
+        "action": str(action or "").strip().lower() or "upload",
+    }
+    for key, value in dict(payload or {}).items():
+        normalized_payload[str(key)] = value
+
+    raw_payload = json.dumps(normalized_payload, ensure_ascii=False).encode("utf-8")
+
+    def _build_node_env() -> Dict[str, str]:
+        env: Dict[str, str] = {}
+        for key, value in os.environ.items():
+            k = str(key or "").strip()
+            if not k:
+                continue
+            env[k] = str(value or "")
+
+        ld_orig = str(env.get("LD_LIBRARY_PATH_ORIG", "") or "").strip()
+        if ld_orig:
+            env["LD_LIBRARY_PATH"] = ld_orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env.pop("_MEIPASS2", None)
+
+        if not str(env.get("PATH", "")).strip():
+            env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        return env
+
+    node_env = _build_node_env()
+    node_bin = _resolve_node_binary()
+
+    def _run_node() -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [node_bin, script_path],
+            input=raw_payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=node_env,
+            check=False,
+            timeout=max(30.0, float(timeout_seconds or 360.0)),
+        )
+
+    try:
+        completed = await asyncio.to_thread(_run_node)
+    except FileNotFoundError as exc:
+        raise TianyiApiError("未找到可用 Node 运行时，无法执行云上传") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise TianyiApiError("云上传执行超时") from exc
+    except Exception as exc:
+        raise TianyiApiError(f"启动云上传脚本失败: {exc}") from exc
+
+    raw_out = bytes(completed.stdout or b"").decode("utf-8", errors="ignore").strip()
+    raw_err = bytes(completed.stderr or b"").decode("utf-8", errors="ignore").strip()
+
+    if int(completed.returncode or 0) != 0 and not raw_out:
+        raise TianyiApiError(
+            f"云上传脚本执行失败: script={script_path} err={raw_err or f'code={completed.returncode}'}"
+        )
+
+    if not raw_out:
+        raise TianyiApiError(f"云上传脚本无输出: script={script_path} err={raw_err or 'empty_stdout'}")
+
+    try:
+        result = json.loads(raw_out)
+    except Exception as exc:
+        raise TianyiApiError(
+            f"云上传脚本输出非 JSON: script={script_path} {exc}; out={_short_text(raw_out)}"
+        ) from exc
+
+    if not isinstance(result, dict):
+        raise TianyiApiError("云上传脚本输出结构异常")
+
+    if not bool(result.get("ok", False)):
+        error_message = str(result.get("error", "") or "云上传失败").strip()
+        diagnostics = result.get("diagnostics")
+        if isinstance(diagnostics, dict) and diagnostics:
+            raise TianyiApiError(error_message, diagnostics=diagnostics)
+        raise TianyiApiError(error_message)
+
+    data = result.get("data")
+    if not isinstance(data, dict):
+        raise TianyiApiError("云上传脚本缺少 data")
+    return data
+
+
+async def _upload_archive_via_js(
+    *,
+    cookie: str,
+    access_token: str,
+    session_key: str,
+    local_file_path: str,
+    remote_folder_parts: Sequence[str],
+    remote_name: str,
+) -> Dict[str, object]:
+    """调用 JS 上传脚本执行目录确保与分片上传。"""
+    return await _invoke_cloud_helper_via_js(
+        action="upload",
+        payload={
+            "cookie": str(cookie or "").strip(),
+            "access_token": str(access_token or "").strip(),
+            "session_key": str(session_key or "").strip(),
+            "local_file_path": str(local_file_path or "").strip(),
+            "remote_folder_parts": [
+                str(item or "").strip()
+                for item in list(remote_folder_parts or [])
+                if str(item or "").strip()
+            ],
+            "remote_name": str(remote_name or "").strip(),
+        },
+        timeout_seconds=360.0,
+    )
+
+
+async def upload_archive_to_cloud(
+    *,
+    cookie: str,
+    local_file_path: str,
+    remote_folder_parts: Sequence[str],
+    remote_name: str,
+) -> Dict[str, object]:
+    """上传本地压缩包到天翼云盘指定目录。"""
+    normalized_cookie = str(cookie or "").strip()
+    if not normalized_cookie:
+        raise TianyiApiError("未登录，缺少 cookie")
+
+    local_path = os.path.realpath(os.path.expanduser(str(local_file_path or "").strip()))
+    if not local_path or not os.path.isfile(local_path):
+        raise TianyiApiError("待上传压缩包不存在")
+
+    remote_file_name = str(remote_name or "").strip() or os.path.basename(local_path)
+    remote_parts = [str(item or "").strip() for item in list(remote_folder_parts or []) if str(item or "").strip()]
+
+    access_token = await fetch_access_token(normalized_cookie)
+    session_key = await fetch_session_key(normalized_cookie, access_token)
+
+    data = await _upload_archive_via_js(
+        cookie=normalized_cookie,
+        access_token=access_token,
+        session_key=session_key,
+        local_file_path=local_path,
+        remote_folder_parts=remote_parts,
+        remote_name=remote_file_name,
+    )
+
+    result: Dict[str, object] = dict(data)
+    result.setdefault("remote_name", remote_file_name)
+    result.setdefault("remote_folder_parts", remote_parts)
+    return result
+
+
+async def list_cloud_archives(
+    *,
+    cookie: str,
+    remote_folder_parts: Sequence[str],
+) -> Dict[str, object]:
+    """列出云端目录下的存档版本文件。"""
+    normalized_cookie = str(cookie or "").strip()
+    if not normalized_cookie:
+        raise TianyiApiError("未登录，缺少 cookie")
+
+    remote_parts = [
+        str(item or "").strip()
+        for item in list(remote_folder_parts or [])
+        if str(item or "").strip()
+    ]
+
+    access_token = await fetch_access_token(normalized_cookie)
+    session_key = await fetch_session_key(normalized_cookie, access_token)
+
+    data = await _invoke_cloud_helper_via_js(
+        action="list_versions",
+        payload={
+            "cookie": normalized_cookie,
+            "access_token": access_token,
+            "session_key": session_key,
+            "remote_folder_parts": remote_parts,
+        },
+        timeout_seconds=180.0,
+    )
+
+    result: Dict[str, object] = dict(data)
+    files_raw = result.get("files")
+    if not isinstance(files_raw, list):
+        files_raw = []
+    files: List[Dict[str, object]] = []
+    for item in files_raw:
+        if not isinstance(item, dict):
+            continue
+        files.append(
+            {
+                "file_id": str(item.get("file_id", "") or ""),
+                "name": str(item.get("name", "") or ""),
+                "size": max(0, int(item.get("size", 0) or 0)),
+                "last_op_time": str(item.get("last_op_time", "") or ""),
+            }
+        )
+    result["files"] = files
+    result["remote_folder_parts"] = remote_parts
+    return result
+
+
+async def download_cloud_archive(
+    *,
+    cookie: str,
+    file_id: str,
+    local_file_path: str,
+) -> Dict[str, object]:
+    """按 file_id 下载云端文件到本地路径。"""
+    normalized_cookie = str(cookie or "").strip()
+    normalized_file_id = str(file_id or "").strip()
+    target_path = os.path.realpath(os.path.expanduser(str(local_file_path or "").strip()))
+
+    if not normalized_cookie:
+        raise TianyiApiError("未登录，缺少 cookie")
+    if not normalized_file_id:
+        raise TianyiApiError("缺少 file_id")
+    if not target_path:
+        raise TianyiApiError("下载路径无效")
+
+    access_token = await fetch_access_token(normalized_cookie)
+    session_key = await fetch_session_key(normalized_cookie, access_token)
+
+    data = await _invoke_cloud_helper_via_js(
+        action="download_file",
+        payload={
+            "cookie": normalized_cookie,
+            "access_token": access_token,
+            "session_key": session_key,
+            "file_id": normalized_file_id,
+            "local_file_path": target_path,
+        },
+        timeout_seconds=600.0,
+    )
+
+    result: Dict[str, object] = dict(data)
+    result["file_id"] = normalized_file_id
+    result["local_file_path"] = str(result.get("local_file_path", "") or target_path)
+    result["file_size"] = max(0, int(result.get("file_size", 0) or 0))
+    return result
