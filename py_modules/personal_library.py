@@ -4,7 +4,6 @@ import hashlib
 import os
 from pathlib import PurePosixPath
 import re
-import shutil
 import uuid
 
 import aiohttp
@@ -157,16 +156,15 @@ async def install(plugin, item, auth):
     if os.path.islink(directory) or os.path.lexists(os.path.join(directory, name)):
         raise ValueError("下载文件已存在，请先核对本地文件")
     os.makedirs(directory, exist_ok=True)
-    if shutil.disk_usage(directory).free < size:
-        raise ValueError("下载空间不足")
-    gids = await plugin._enqueue_files(directory, [url], [name], baidu=item["server"] == "百度")
+    gids, root, estimate = await plugin._queue_game(
+        gid, directory, [url], [name], [size], platform=item["platform"], baidu=item["server"] == "百度")
     tid = uuid.uuid4().hex[:12]
     task = dict(task_id=tid, gids=gids, gid=gids[0], game_id=gid, game_title=item["title"],
                 file_names=[name], file_name=name, file_size=size, file_sizes=[size], total=size,
                 file_path=os.path.join(directory, name), personal_dir=directory, platform=item["platform"],
                 game_type=classify_game(gid, item["platform"], name), status="downloading",
                 speed=0, completed=0, progress=0, error="", cover_url="")
-    task["install_root"] = plugin._install_base()
+    task.update(install_root=root, install_size_bytes=estimate)
     plugin._downloads[tid] = task
     plugin._checkpoint()
     return task

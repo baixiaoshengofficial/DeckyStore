@@ -24,7 +24,7 @@ def atomic_json(path, data):
 _FIELDS = frozenset("""task_id gids gid game_id game_title file_names file_name file_sizes file_size
 status progress completed total file_path personal_dir platform game_type multi_disc disc_variant_index
 extract_status extract_output rom_path import_status steam_appid steam_exe start_dir launch_options
-compat_tool crt_wrapper verified_files install_root install_size_bytes""".split())
+compat_tool crt_wrapper cancel_pending verified_files install_root install_size_bytes""".split())
 
 
 class TaskJournal:
@@ -50,7 +50,9 @@ class TaskJournal:
         for row in rows:
             task = {k:v for k,v in row.items() if k in _FIELDS}
             task.update(speed=0, recovered=True)
-            if task.get("extract_status") == "running":
+            if task.get("cancel_pending"):
+                task.update(status="failed", error="部分文件未取消，请再次取消任务")
+            elif task.get("extract_status") == "running":
                 task.update(extract_status="failed", extract_error="上次解压中断，文件已保留，请重新解压")
             elif task.get("extract_status") == "complete" and task.get("import_status") != "complete":
                 task.update(import_status="failed", import_error="上次导入中断，请核对 Steam 库后重试")

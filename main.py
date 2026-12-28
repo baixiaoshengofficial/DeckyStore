@@ -1037,6 +1037,7 @@ from classic.bridge import ClassicBridge, with_classic
 from search_library import PageCache
 from task_journal import TaskJournal, reconcile
 import install_storage
+from weakref import WeakValueDictionary
 from catalog_source import fetch_catalog, read_catalog, RefreshQueue
 
 
@@ -1050,6 +1051,8 @@ class Plugin:
         self._last_save_event = {}
         self._personal = {}
         self._personal_lock = asyncio.Lock()
+        self._enqueue_lock = asyncio.Lock()
+        self._task_locks = WeakValueDictionary()
         self._scans = {}
         self._scan_progress = {}
         self._pages = PageCache()
@@ -1860,8 +1863,6 @@ class Plugin:
 
         if is_multi_disc and disc_variants:
             # 所有盘共享同一个分享链接 → 解析一次，下载全部匹配文件
-            download_dir = self._get_dl_dir()
-            os.makedirs(download_dir, exist_ok=True)
 
             # 收集所有盘的文件名和密码
             all_disc_names: list[str] = []
@@ -1927,7 +1928,12 @@ class Plugin:
             if self._engine and self._engine.ready:
                 if len(dl_urls) != len(all_disc_names):
                     return _err("部分光盘链接不可用，请重试")
-                gids = await self._enqueue_files(download_dir, dl_urls, dl_names)
+                try:
+                    download_dir = self._get_dl_dir()
+                    gids, root, estimate = await self._queue_game(
+                        game_id, download_dir, dl_urls, dl_names, dl_sizes)
+                except Exception as exc:
+                    return _err(str(exc))
 
                 task_id = uuid.uuid4().hex[:12]
                 # 从 catalog 反查封面 URL
@@ -1949,9 +1955,7 @@ class Plugin:
                     "file_path": os.path.join(download_dir, dl_names[0]) if dl_names else "",
                     "cover_url": cover_url,
                 }
-                task["install_root"] = self._install_base()
-                task["install_size_bytes"] = next((_try_int(row.get("install_size_bytes")) for row in self._catalog_items
-                                                   if str(row.get("game_id"))==game_id),0)
+                task.update(install_root=root, install_size_bytes=estimate)
                 self._downloads[task_id] = task
                 self._checkpoint()
                 return _ok(task)
@@ -2063,11 +2067,14 @@ class Plugin:
 
             # Python 引擎（优先，asyncio 适配 Decky 环境）
             if self._engine and self._engine.ready:
-                download_dir = self._get_dl_dir()
-                os.makedirs(download_dir, exist_ok=True)
                 if len(all_urls) != len(dl_files):
                     return _err("部分分卷链接不可用，请重试")
-                gids = await self._enqueue_files(download_dir, all_urls, all_names)
+                try:
+                    download_dir = self._get_dl_dir()
+                    gids, root, estimate = await self._queue_game(
+                        game_id, download_dir, all_urls, all_names, all_sizes)
+                except Exception as exc:
+                    return _err(str(exc))
                 cover_url = ""
                 for item in self._catalog_items:
                     if str(item.get("game_id", "")) == game_id:
@@ -2095,9 +2102,7 @@ class Plugin:
                     "file_path": os.path.join(download_dir, all_names[0]) if all_names else "",
                     "cover_url": cover_url,
                 }
-                task["install_root"] = self._install_base()
-                task["install_size_bytes"] = next((_try_int(row.get("install_size_bytes")) for row in self._catalog_items
-                                                   if str(row.get("game_id"))==game_id),0)
+                task.update(install_root=root, install_size_bytes=estimate)
                 self._downloads[task_id] = task
                 self._checkpoint()
                 decky.logger.info("download_start: using Python engine, %d files, task=%s", len(gids), task_id)
@@ -2119,10 +2124,12 @@ class Plugin:
             return _err(str(e))
 
     async def download_poll(self, payload=None, task_id: str = ""):
-        try:
-            return await self._poll_task(payload,task_id)
-        finally:
-            self._checkpoint()
+        key = str(payload.get("task_id", task_id) if isinstance(payload, dict) else task_id)
+        async with self._task_locks.setdefault(key, asyncio.Lock()):
+            try:
+                return await self._poll_task(payload,task_id)
+            finally:
+                self._checkpoint()
 
     async def _poll_task(self, payload, task_id):
         task_id = str(payload.get("task_id", task_id) if isinstance(payload, dict) else str(task_id or ""))
@@ -3232,6 +3239,31 @@ class Plugin:
             await asyncio.shield(self._engine_job)
         return _ok({"tasks": list(self._downloads.values())})
 
+    async def _queue_game(self, game_id, directory, urls, names, sizes, *, platform="", baidu=False):
+        from install_pipeline import is_rom
+        row = next((r for r in self._catalog_items if game_id and str(r.get("game_id")) == game_id), {})
+        estimate = max(0, _try_int(row.get("install_size_bytes")))
+        if names and is_rom(names[0], platform or row.get("platform") or ""):
+            estimate = sum(max(0, _try_int(size)) for size in sizes)
+        async with self._enqueue_lock:
+            root = self._install_base()
+            paths = {os.path.realpath(os.path.join(directory, name)) for name in names}
+            for task in self._downloads.values():
+                if (task.get("status") == "failed" and not task.get("cancel_pending")) or task.get("import_status") == "complete":
+                    continue
+                if game_id and task.get("game_id") == game_id:
+                    raise ValueError("游戏已有任务，请在首页查看或重试")
+                first = task.get("file_path")
+                if first:
+                    folder = os.path.dirname(first)
+                    files = task.get("file_names") or [os.path.basename(first)]
+                    if any(os.path.realpath(os.path.join(folder, f)) in paths for f in files):
+                        raise ValueError("其他任务正在使用同名下载文件，请检查下载队列")
+            await asyncio.to_thread(install_storage.preflight, directory, root, sizes, names, estimate)
+            gids = await self._enqueue_files(directory, urls, names, baidu=baidu)
+            # Callers register the returned task before yielding to the event loop.
+            return gids, root, estimate
+
     async def _enqueue_files(self, directory, urls, names, *, baidu=False):
         if not names or len(urls) != len(names) or len(set(names)) != len(names):
             raise ValueError("下载列表为空、重复或缺少链接")
@@ -3256,6 +3288,10 @@ class Plugin:
     async def _control_download(self, payload, task_id, action):
         if isinstance(payload, dict):
             task_id = payload.get("task_id", task_id)
+        async with self._task_locks.setdefault(str(task_id), asyncio.Lock()):
+            return await self._apply_download_control(task_id, action)
+
+    async def _apply_download_control(self, task_id, action):
         task = self._downloads.get(task_id)
         if not task:
             return _err("任务不存在")
@@ -3268,6 +3304,9 @@ class Plugin:
         gids = task.get("gids") or ([task["gid"]] if task.get("gid") else [])
         if gids and (not self._engine or not self._engine.ready):
             return _err("下载引擎未就绪")
+        if task.get("cancel_pending") and action != "remove":
+            return _err("部分文件已取消，请重试取消剩余任务")
+        previous_count = len(gids)
         try:
             for gid in list(gids):
                 rpc = self._engine.rpc
@@ -3284,9 +3323,13 @@ class Plugin:
                 elif action == "resume" and state == "paused":
                     await rpc.resume(gid)
         except Exception as exc:
+            if action == "remove" and len(gids) < previous_count:
+                task.update(status="failed", cancel_pending=True, error="部分文件未取消，请再次取消任务")
+                self._checkpoint()
             return _err(str(exc))
-        if gids and hasattr(self._engine.rpc,"save_session"):
-            await self._engine.rpc.save_session()
+        finally:
+            if previous_count and hasattr(self._engine.rpc, "save_session"):
+                await self._engine.rpc.save_session()
         if action == "remove":
             self._downloads.pop(task_id, None)
             self._checkpoint()
@@ -4003,7 +4046,7 @@ class Plugin:
             from emulator_deploy import init as deploy_init, deploy_missing
             deploy_init(os.path.dirname(os.path.abspath(__file__)),
                         mark_file=os.path.join(_state_dir(), "emu_deploy.json"))
-            install_path = self._install_base()
+            install_path = str(install_storage.storage_path(self._install_base()))
             # 仅在启动时单次调用；若与用户卸载/重装并发，deploy_one 的临时目录+rename 机制可保证最终一致
             result = await asyncio.to_thread(deploy_missing, install_path)
             deployed = [p for p, s in result.items() if s == "deployed"]
@@ -4032,7 +4075,7 @@ class Plugin:
     def _emulator_install_dir(self, info: dict) -> str:
         """模拟器安装目录：{install_path}/Emulators/{platform}"""
         import json as _json
-        base = self._install_base()
+        base = str(install_storage.storage_path(self._install_base()))
         d = os.path.join(base, "Emulators", info["id"])
         os.makedirs(d, exist_ok=True)
         return d
@@ -4145,9 +4188,13 @@ class Plugin:
                 pass
         return defaults
 
-    def _get_dl_dir(self) -> str:
+    def _download_base(self) -> str:
         s = self._load_settings_dict()
         dl = s.get("download_path") or os.path.join(os.path.expanduser("~"), "FreedeckGames", "freedeckInstall")
+        return dl
+
+    def _get_dl_dir(self) -> str:
+        dl = str(install_storage.storage_path(self._download_base()))
         os.makedirs(dl, exist_ok=True)
         return dl
 
@@ -4231,6 +4278,7 @@ class Plugin:
                 if val and isinstance(val, str):
                     if not os.path.isabs(val) or os.path.realpath(val) in ("/",os.path.expanduser("~")):
                         return _err("请指定游戏专用的绝对路径")
+                    install_storage.storage_path(val)
                     os.makedirs(val,exist_ok=True)
                     if not os.access(val,os.W_OK):
                         return _err("目录不可写")
@@ -4816,13 +4864,11 @@ class Plugin:
         return _ok({"ok": True})
 
     async def ping(self):
-        import shutil
-        root = self._install_base()
-        path = os.path.abspath(root)
-        while not os.path.exists(path):
-            path = os.path.dirname(path)
-        disk = shutil.disk_usage(path)
+        install, download = await asyncio.gather(
+            asyncio.to_thread(install_storage.describe, self._install_base()),
+            asyncio.to_thread(install_storage.describe, self._download_base()))
         return _ok(dict(ok=True,http=self._http_ok,rust=_core is not None,
                         engine=bool(self._engine and self._engine.ready),catalog=len(self._catalog_items),
-                        free=disk.free,total=disk.total,root=root,journal=bool(self._journal),
+                        install=install,download=download,
+                        free=install["free"],total=install["total"],root=install["root"],journal=bool(self._journal),
                         recovered=sum(1 for t in self._downloads.values() if t.get("recovered"))))

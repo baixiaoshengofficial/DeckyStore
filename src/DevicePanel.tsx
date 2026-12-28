@@ -1,7 +1,7 @@
 import {ButtonItem,ConfirmModal,showModal} from "@decky/ui";
 import {toaster} from "@decky/api";
 import {useEffect,useState} from "react";
-import {cloudSaveResolveConflict,diagnostics,pendingSaves,type Diagnostics,type SaveConflict} from "./api";
+import {cloudSaveResolveConflict,diagnostics,pendingSaves,type Diagnostics,type StorageInfo,type SaveConflict} from "./api";
 
 export function SaveConflicts(){
   const [records,setRecords]=useState<Record<string,SaveConflict>>({});
@@ -48,33 +48,50 @@ export function SaveConflicts(){
     </section>)}</>;
 }
 
+function Volume({title, disk, shared=false}:{title:string; disk:StorageInfo; shared?:boolean}){
+  const gb=(bytes:number)=>(bytes/1073741824).toFixed(1);
+  const fraction=disk.free/Math.max(1,disk.total);
+  return <section style={{padding:"8px 0",borderBottom:"1px solid #42535e"}}>
+    <strong>{title}</strong>
+    {disk.error ? <div style={{color:"#ffd08a",overflowWrap:"anywhere"}}>{disk.error}</div>
+      : shared ? <div>与安装目录共用空间</div>
+      : <>
+        <div>剩余 {gb(disk.free)} / {gb(disk.total)} GiB</div>
+        <div style={{background:"#384955",height:6,margin:"6px 0"}}>
+          <div style={{height:6,background:fraction<0.1?"#ffd08a":"#79d6ff",width:(100*fraction)+"%"}}/>
+        </div>
+      </>}
+    <div style={{fontSize:13,color:"#bfd5e6",overflowWrap:"anywhere"}}>{disk.root}</div>
+  </section>;
+}
+
 export function DevicePanel(){
   const [data,set]=useState<Diagnostics>();
   const [message,report]=useState("");
+  const [busy,setBusy]=useState(false);
   const refresh=async()=>{
+    setBusy(true);
     report("正在检查…");
     try{
       const result=await diagnostics();
       if(!result.data || result.status!=="success") throw Error(result.message || "后端无响应");
       set(result.data);report("");
-    }catch(e:any){report(e.message);}
+    }catch(e:any){set(undefined);report(e.message || "检查失败，请重试");}
+    finally{setBusy(false);}
   };
   useEffect(()=>{void refresh();},[]);
   const apps=(window as any).SteamClient?.Apps;
-  const gb=(bytes:number)=>(bytes/1073741824).toFixed(1);
+  const shared=data?.install?.device!==undefined && data.install.device===data.download?.device;
   return <div style={{color:"#e3effa",lineHeight:1.6,padding:"6px 12px",fontSize:14}}>
     {data && <>
-      <strong>安装盘剩余 {gb(data.free)} GiB</strong>
-      <div style={{background:"#384955",height:6,margin:"6px 0"}}>
-        <div style={{height:6,background:"#79d6ff",width:(100*data.free/Math.max(1,data.total))+"%"}}/>
-      </div>
-      <div style={{fontSize:13,color:"#bfd5e6",overflowWrap:"anywhere"}}>{data.root}</div>
+      <Volume title="安装目录" disk={data.install ?? data}/>
+      {data.download && <Volume title="下载缓存" disk={data.download} shared={shared}/>}
       <p>目录 {data.catalog} 条 · 恢复任务 {data.recovered} 个</p>
       {Object.entries({"下载服务":data.engine,"解压引擎":data.rust,"本地服务":data.http,"任务记录":data.journal,
         "Steam 快捷方式":typeof apps?.AddShortcut==="function"}).map(([label,ready])=>
         <div key={label} style={{display:"flex",justifyContent:"space-between"}}>{label}<span style={{color:ready?"#95edd4":"#ffd08a"}}>{ready?"就绪":"未就绪"}</span></div>)}
     </>}
     <div role="status">{message}</div>
-    <ButtonItem layout="below" onClick={()=>void refresh()}>重新检查</ButtonItem>
+    <ButtonItem layout="below" disabled={busy} onClick={()=>void refresh()}>重新检查</ButtonItem>
   </div>;
 }

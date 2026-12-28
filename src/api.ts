@@ -397,5 +397,6 @@ export type SaveConflict = {title:string; appid:number; created_at:string; cloud
 export const pendingSaves = callable<[],ApiResponse<{pending:Record<string,SaveConflict>}>>("cloud_save_get_pending");
 export const retryInstall = callable<[{task_id:string}],ApiResponse<DownloadTask>>("retry_install");
 export const scanProgress = callable<[{provider:string;cancel?:boolean}],ApiResponse<{running:boolean;folders:number;count:number}>>("scan_progress");
-export type Diagnostics = {engine:boolean; rust:boolean; http:boolean; journal:boolean; catalog:number; root:string; free:number; total:number; recovered:number};
+export type StorageInfo = {root:string; free:number; total:number; device?:number; error?:string};
+export type Diagnostics = {install?:StorageInfo; download?:StorageInfo; engine:boolean; rust:boolean; http:boolean; journal:boolean; catalog:number; root:string; free:number; total:number; recovered:number};
 export const diagnostics = callable<[],ApiResponse<Diagnostics>>("ping");
