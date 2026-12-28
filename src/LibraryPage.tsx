@@ -3,7 +3,8 @@
    ═══════════════════════════════════════════ */
 
 import { useNextPage, usePages } from "./library/usePages";
-import { scanProgress, scanPersonal, installPersonal } from "./api";
+import {CloudScan} from "./library/CloudScan";
+import { installPersonal } from "./api";
 import { searchCommunity } from "./classic";
 import { Navigation, Tabs, SteamSpinner, Focusable, TextField, DropdownItem, ButtonItem, PanelSection } from "@decky/ui";
 import { toaster } from "@decky/api";
@@ -299,12 +300,11 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
   const [source, setSource] = useState(fixed || DEFAULT_SOURCE);
   const [revision, refresh] = useState(0);
   const [provider, setProvider] = useState("天翼");
-  const [path, setPath] = useState(()=>localStorage.getItem("ds.path.天翼")||"/Games");
-  const [scanning, setScanning] = useState(false);
-  const [notice, setNotice] = useState("");
-  const enabled = !!fixed || !!query.trim() || source !== "all";
-  const local = usePages(query.trim(),platform,genre,source,enabled && source !== "资源池",revision);
-  const pool = usePages(query.trim(),platform,genre,"资源池",enabled && ["all","资源池"].includes(source),revision);
+  const [maxBytes, setMaxBytes] = useState(0);
+  const enabled = !!fixed || !!query.trim() || source !== "all" || platform !== "all" || genre !== "all" || !!maxBytes;
+  const local = usePages(query.trim(),platform,genre,source,enabled && source !== "资源池",revision,maxBytes,
+    fixed==="我的云盘" ? provider : undefined);
+  const pool = usePages(query.trim(),platform,genre,"资源池",enabled && ["all","资源池"].includes(source),revision,maxBytes);
   // Append new pages in arrival order so the focused card never shifts when
   // a slower source returns or the other source advances a page.
   const [results,setResults] = useState<CatalogItem[]>([]);
@@ -316,37 +316,12 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
     });
   },[local.items,pool.items]);
   const loading = !results.length && (local.busy || pool.busy);
-  const more = local.more || pool.more;
+  const more = (local.more && !local.failed) || (pool.more && !pool.failed);
   const loadNext = () => {
-    if (local.more) local.load();
-    if (pool.more) pool.load();
+    if (local.more && !local.failed) local.load();
+    if (pool.more && !pool.failed) pool.load();
   };
   const marker = useNextPage(results.length,more,loadNext);
-  useEffect(()=>{
-    if(!scanning) return;
-    let live=true;
-    const timer=setInterval(async ()=>{
-      try{
-        const r=await scanProgress({provider});
-        if(live && r.data?.running) setNotice("已扫描 "+r.data.folders+" 个目录，识别到 "+r.data.count+" 款");
-      }catch{}
-    },1200);
-    return ()=>{live=false;clearInterval(timer);};
-  },[provider,scanning]);
-  const scan = async () => {
-    if(scanning){
-      try{await scanProgress({provider,cancel:true});}catch{setNotice("取消失败，请稍后重试");}
-      return;
-    }
-    setScanning(true);
-    setNotice("");
-    try {
-      const r = await scanPersonal({provider,path});
-      if(r.status==="success") localStorage.setItem("ds.path."+provider,path);
-      setNotice(r.status === "success" ? provider+"识别到 "+r.data?.count+" 款，选择游戏即可安装" : r.message || "扫描失败");
-    } catch { setNotice("读取超时，请选择较小的目录重试"); }
-    finally { setScanning(false); refresh(x=>x+1); }
-  };
   const installing = useRef(new Set<string>());
   const install = async (item:CatalogItem) => {
     if (installing.current.has(item.game_id)) return;
@@ -365,6 +340,7 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
   const dropdown1Ref = useRef<HTMLDivElement>(null);
   const dropdown2Ref = useRef<HTMLDivElement>(null);
   const dropdown3Ref = useRef<HTMLDivElement>(null);
+  const sizeRef = useRef<HTMLDivElement>(null);
 
   const onCardOpen = (item:CatalogItem) => {
     if (item.origin === "我的云盘") { void install(item); return; }
@@ -411,7 +387,8 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
     if (btn === 9) { // UP
       if (idx >= columns) return focusResultCard(idx - columns);
       // 第一行 UP → 平台筛选栏
-      return fixed ? focusSearchInput() : focusDropdown(dropdown1Ref);
+      if (fixed) return focusSearchInput();
+      return focusDropdown([dropdown1Ref,dropdown2Ref,dropdown3Ref,sizeRef,sizeRef][idx]);
     }
     if (btn === 10) { // DOWN
       const below = idx + columns;
@@ -419,7 +396,7 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
       return false;
     }
     return false;
-  }, [results, focusResultCard, focusSearchInput]);
+  }, [results, fixed, focusResultCard, focusSearchInput, focusDropdown]);
 
   return (
     <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
@@ -433,14 +410,7 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
         />
       </div>
 
-      {fixed === "我的云盘" && <>
-        <div style={{display:"flex",gap:10,alignItems:"center"}}>
-          <DropdownItem label="云盘" rgOptions={["天翼","百度"].map(data=>({data,label:data}))} selectedOption={provider} onChange={o=>{if(!scanning){const next=String(o.data);setProvider(next);setPath(localStorage.getItem("ds.path."+next)||"/Games");setNotice("");}}} />
-          <TextField label="游戏目录" value={path} onChange={(e:any)=>{if(!scanning)setPath(e.target.value)}} />
-          <ButtonItem layout="below" onClick={scan}>{scanning?"停止扫描":"扫描游戏"}</ButtonItem>
-        </div>
-        <div role="status" style={{fontSize:13,color:"#a6dbff"}}>{notice || "先登录网盘，再扫描指定目录。选择卡片一键安装，建议按 PC、PS2、Switch 等分文件夹。"}</div>
-      </>}
+      {fixed === "我的云盘" && <CloudScan key={provider} provider={provider} select={setProvider} changed={()=>refresh(x=>x+1)}/>}
       {fixed === "资源池" && <div style={{display:"flex",alignItems:"center",gap:12}}>
         <span>来自腾讯文档的社区分享，安装需登录对应网盘。</span>
         <ButtonItem layout="below" onClick={()=>searchCommunity(query)}>投稿与点赞</ButtonItem>
@@ -476,15 +446,22 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
             strDefaultLabel="全部"
           />
         </div>
+        <div ref={sizeRef} style={{flex:1,minWidth:0}}>
+          <DropdownItem label="下载量" selectedOption={maxBytes}
+            rgOptions={[0,1,5,10,30,50].map(n=>({data:n*1073741824,label:n?"≤ "+n+" GiB":"不限"}))}
+            onChange={o=>setMaxBytes(Number(o.data))}/>
+        </div>
       </div>
 
       </>}
       <div style={{flex:1,minHeight:0,overflowY:"auto",paddingBottom:40}}>
         {enabled && <div style={{fontSize:13,padding:"5px 0 12px",color:"#b2defa"}}>
           已显示 {results.length} / {local.total+pool.total} {pool.busy && " · 正在读取社区资源…"}
-          {(local.message || pool.message) && <ButtonItem layout="below" onClick={()=>refresh(x=>x+1)}>
-            {local.message || pool.message} · 重试
-          </ButtonItem>}
+          {!!maxBytes && " · 仅统计已标注大小的条目"}
+          {[local,pool].map((page,i)=>page.message && <ButtonItem key={i} layout="below" disabled={page.busy}
+            onClick={()=>page.failed?page.load():refresh(x=>x+1)}>
+            {i?"社区":"目录"} · {page.message} · {page.failed?"重试本页":"刷新"}
+          </ButtonItem>)}
         </div>}
         {loading ? (
           <div style={{ display: "flex", justifyContent: "center", padding: 40 }}>
@@ -492,11 +469,11 @@ function SearchPool({ onOpen, fixed }: { fixed?:string; onOpen: (item: CatalogIt
           </div>
         ) : !enabled ? (
           <div style={{ textAlign: "center", padding: 60, color: "#8b929a", fontSize: 13 }}>
-            搜索游戏库、社区分享和已扫描的云盘游戏
+            输入关键词，或直接按平台、类型、来源和下载量筛选游戏
           </div>
         ) : results.length === 0 ? (
           <div style={{ textAlign: "center", padding: 60, color: "#8b929a", fontSize: 13 }}>
-            {local.message || pool.message ? "暂无可显示的结果" : source === "我的云盘" ? "请在「我的云盘」页扫描游戏目录" : "未找到匹配的游戏"}
+            {local.message || pool.message ? "暂无可显示的结果" : source === "我的云盘" && !query.trim() ? "请在「我的云盘」页扫描游戏目录" : "未找到匹配的游戏"}
           </div>
         ) : (
           <div style={{

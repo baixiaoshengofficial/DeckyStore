@@ -288,8 +288,8 @@ def _group_catalog_items(items: list[dict]) -> list[dict]:
         plat = str(g.get('platform', '') or '').strip().lower() or 'unknown'
         title_key = str(g.get('title_zh', '') or g.get('title_en', '') or g.get('title', '')).strip()
         key = f'{plat}:{_normalize_title_key(title_key)}'
-        if not key:
-            key = f'{plat}:misc:{g.get("game_id", "")}'
+        if not title_key:
+            key = f'{plat}:misc:{g.get("game_id") or g.get("file_name") or len(groups)}'
         groups.setdefault(key, []).append(g)
 
     result: list[dict] = []
@@ -1034,7 +1034,7 @@ def _get_compatdata_save_path(appid: int) -> str:
 
 
 from classic.bridge import ClassicBridge, with_classic
-from search_library import PageCache
+from search_library import PageCache, display_size, download_bytes
 from task_journal import TaskJournal, reconcile
 import install_storage
 from weakref import WeakValueDictionary
@@ -1642,13 +1642,13 @@ class Plugin:
             "title_en": str(g.get("title_en", "")),
             "platform": str(g.get("platform", "")).strip(),
             "cover_url": cover,
-            "size_text": str(g.get("size_text", "")),
+            "size_text": display_size(g),
             "genre": str(g.get("genre") or g.get("categories") or ""),
             "category_parent": str(g.get("category_parent") or ""),
             "origin": str(g.get("origin") or "官方"),
             "down_url": str(g.get("down_url", "")),
             "file_name": str(g.get("file_name", "")),
-            "size_bytes": _try_int(g.get("size_bytes")),
+            "size_bytes": download_bytes(g),
             "pwd": str(g.get("pwd", "")),
             "server": str(g.get("server", "")),
             "version": str(g.get("version", "")),
@@ -3525,47 +3525,79 @@ class Plugin:
         from live_steam import acknowledge
         return _ok({"accepted": acknowledge(payload)})
 
-    def _forget_personal(self,provider):
-        if provider in self._scans:
-            self._scans[provider].cancel()
-        self._personal.pop(provider,None)
+    def _forget_personal(self, provider):
+        job = self._scans.pop(provider, None)
+        if job:
+            job.cancel()
+        self._scan_progress.pop(provider, None)
+        self._personal.pop(provider, None)
         self._pages.clear()
 
-    async def scan_progress(self,payload):
+    async def scan_progress(self, payload):
         provider = payload.get("provider")
+        if provider not in ("百度", "天翼"):
+            return _err("未知网盘")
         if payload.get("cancel") and provider in self._scans:
             self._scans[provider].cancel()
-        return _ok(self._scan_progress.get(provider,{"running":False}))
+        return _ok(dict(self._scan_progress.get(provider, {"running": False})))
 
     async def scan_personal(self, payload):
-        import personal_library as drive
         provider = payload.get("provider")
-        if provider not in ("百度","天翼"):
+        if provider not in ("百度", "天翼"):
             return _err("未知网盘")
         if provider in self._scans:
             return _err("该网盘正在扫描")
-        self._scans[provider] = asyncio.current_task()
-        progress = self._scan_progress[provider] = dict(running=True,count=0,folders=0)
+        path = str(payload.get("path") or "/Games").strip() or "/Games"
+        progress = dict(running=True, count=0, folders=0, path=path, id=uuid.uuid4().hex)
+        self._scan_progress[provider] = progress
+        job = asyncio.create_task(self._run_scan(provider, progress))
+        self._scans[provider] = job
+
+        def finish(done):
+            if self._scans.get(provider) is done:
+                self._scans.pop(provider, None)
+                progress["running"] = False
+                if done.cancelled():
+                    progress.update(message="已停止扫描", success=False)
+        job.add_done_callback(finish)
+        if payload.get("background"):
+            return _ok(dict(progress))
+        try:
+            return await job
+        except asyncio.CancelledError:
+            return _err("已停止扫描")
+
+    async def _run_scan(self, provider, progress):
+        import personal_library as drive
         try:
             auth = await drive.credentials(self, provider)
+            if self._scans.get(provider) is not asyncio.current_task():
+                return _err("已停止扫描")
             key = drive.session_key(auth)
             if provider in self._personal and self._personal[provider][0] != key:
                 self._personal.pop(provider)
                 self._pages.clear()
-            index = await drive.scan(provider,auth,payload.get("path") or "/Games",progress)
-            self._personal[provider] = (key,index)
+            previous = self._personal.get(provider, (key, {}))[1]
+            index = await drive.scan(provider, auth, progress["path"], progress)
+            if self._scans.get(provider) is not asyncio.current_task():
+                return _err("已停止扫描")
+            self._personal[provider] = (key, index)
             self._pages.clear()
-            progress.update(count=len(index))
-            return _ok({"count":len(index)})
+            added = len(index.keys() - previous.keys())
+            removed = len(previous.keys() - index.keys())
+            progress.update(count=len(index), added=added, removed=removed, success=True,
+                            message=f"{provider}识别到 {len(index)} 款 · 新增 {added} · 移出索引 {removed}")
+            return _ok({"count": len(index), "added": added, "removed": removed})
         except asyncio.CancelledError:
-            return _err("已停止扫描")
+            reason = "已停止扫描"
         except ValueError as exc:
-            return _err(str(exc))
+            reason = str(exc)
         except Exception:
-            return _err("读取失败，请检查网盘登录、目录权限和网络")
-        finally:
-            self._scans.pop(provider,None)
-            progress["running"] = False
+            reason = "读取失败，请检查网盘登录、目录权限和网络"
+        if provider in self._personal:
+            reason += "，保留上次扫描结果"
+        progress.update(success=False, message=reason)
+        return _err(reason)
 
     async def install_personal(self, payload):
         import personal_library as drive
@@ -3597,8 +3629,18 @@ class Plugin:
             query = str(opts.get("query", opts.get("q", query)) or "")
             platform = str(opts.get("platform", platform) or "all").lower()
             source = opts.get("source", "官方")
-            key = ("search",source,platform,opts.get("genre"),query,page_size)
-            cached = self._pages.get(key,page)
+            limit = max(0, int(opts.get("max_bytes") or 0))
+            provider = opts.get("provider") if source == "我的云盘" else None
+            generation = self._pages.generation
+            snapshot = str(opts.get("snapshot") or "")
+            if opts.get("freeze") and page == 1:
+                snapshot = uuid.uuid4().hex
+            key = ("search", source, platform, opts.get("genre"), query, page_size, limit, provider, snapshot)
+            cached = self._pages.get(key, page)
+            if snapshot and page > 1 and not cached:
+                # The old list was evicted or invalidated. Never mix it with a new page.
+                page, snapshot = 1, uuid.uuid4().hex
+                key = (*key[:-1], snapshot)
             if cached:
                 grouped,warning = cached
             else:
@@ -3610,7 +3652,9 @@ class Plugin:
                     for items in self._platform_cache.values():
                         rows.extend(("官方", g) for g in items)
                 if source in ("all", "我的云盘"):
-                    for _, entries in self._personal.values():
+                    for name, (_, entries) in self._personal.items():
+                        if provider and name != provider:
+                            continue
                         rows.extend(("我的云盘", g) for g in entries.values())
                 if source in ("all", "多网盘", "资源池"):
                     try:
@@ -3631,14 +3675,16 @@ class Plugin:
                         if source == "资源池":
                             return _err("腾讯文档读取失败，请检查网络或文档访问权限后重试")
                         warning = "多网盘目录暂不可用"
-                grouped = await asyncio.to_thread(search, rows, query, platform, opts.get("genre"), _group_catalog_items)
+                grouped = await asyncio.to_thread(search, rows, query, platform, opts.get("genre"), _group_catalog_items, limit)
+                if generation != self._pages.generation and source in ("all", "我的云盘"):
+                    return _err("云盘目录已变化，请刷新结果")
                 self._pages.put(key,grouped,warning)
             total = len(grouped)
             start = (page - 1) * page_size
             end = start + page_size
 
             return _ok({
-                "items": self._enrich_cover(grouped[start:end]), "warning": warning,
+                "items": self._enrich_cover(grouped[start:end]), "warning": warning, "snapshot": snapshot,
                 "page": page,
                 "page_size": page_size,
                 "total": total,

@@ -37,6 +37,8 @@ export const GameCard = memo(function GameCard(props: {
   const size = item.size_text || "";
   const preloadedRef = useRef(false);
 
+  useEffect(()=>{setImgErr(false);preloadedRef.current=false;},[item.cover_url]);
+
   const onFocus = useCallback(() => {
     setSideLeft(gridIndex % columns === columns - 1);
     onFocusIndex?.(gridIndex);
@@ -114,7 +116,7 @@ export const GameCard = memo(function GameCard(props: {
           <div className={`freedeck-library-grid-card-sideinfo${sideLeft ? " is-sideinfo-left" : ""}`}>
             <div className="freedeck-library-grid-card-sideinfo-title">{title || "-"}</div>
             {subtitle && <div className="freedeck-library-grid-card-sideinfo-subtitle">{subtitle}</div>}
-            {size && <div className="freedeck-library-grid-card-sideinfo-size">存储空间 {size}</div>}
+            {size && <div className="freedeck-library-grid-card-sideinfo-size">下载量 {size}</div>}
             {(item as any).multi_disc && (
               <div style={{ fontSize: 11, color: "rgba(236,242,247,.72)", marginTop: 2 }}>
                 {(item as any).disc_count} 光盘

@@ -1,6 +1,6 @@
 {
   "name": "deckystore",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DeckyStore for Steam Deck",
   "type": "module",
   "scripts": {

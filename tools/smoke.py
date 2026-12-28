@@ -122,6 +122,11 @@ async def run():
             assert not page_ids.intersection(keys)
             page_ids.update(keys)
         print("Three library pages and category metadata passed")
+        small = await plugin.list_catalog(dict(source="官方", max_bytes=1024**3, page_size=100))
+        assert small["status"] == "success" and small["data"]["total"] > 0
+        assert all(0 < item["size_bytes"] <= 1024**3 and item["size_text"]
+                   for item in small["data"]["items"])
+        print("Size filter passed", small["data"]["total"])
         await transfer(plugin, Path.home())
     finally:
         await plugin._unload()

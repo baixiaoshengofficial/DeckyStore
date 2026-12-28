@@ -1,3 +1,4 @@
+import "./pagination.mjs";
 import assert from "node:assert/strict";
 import * as React from "react";
 import * as jsx from "react/jsx-runtime";

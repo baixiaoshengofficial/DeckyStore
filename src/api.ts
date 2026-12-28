@@ -145,8 +145,8 @@ export const qrStart = callable<[], ApiResponse<QrState>>("tianyi_qr_start");
 export const qrStatus = callable<[string], ApiResponse<QrState>>("tianyi_qr_status");
 export const qrStop = callable<[string], ApiResponse<QrState>>("tianyi_qr_stop");
 export const listCatalog = callable<
-  [{ page?: number; page_size?: number; platform?: string; genre?: string; source?: string; refresh?: boolean; query?: string }],
-  ApiResponse<{ items: CatalogItem[]; warning?: string; page: number; total: number; has_more: boolean }>
+  [{ page?: number; page_size?: number; platform?: string; genre?: string; source?: string; max_bytes?:number; freeze?:boolean; snapshot?:string; provider?:string; refresh?: boolean; query?: string }],
+  ApiResponse<{ items: CatalogItem[]; snapshot?:string; warning?: string; page: number; total: number; has_more: boolean }>
 >("list_catalog");
 
 /* ── 设置 callable ─────────────────────── */
@@ -389,14 +389,15 @@ export const playLaterRemove = callable<
 
 export const PAGE_SIZE = 30;
 
-export const scanPersonal = callable<[{provider:string; path:string}], ApiResponse<{count:number}>>("scan_personal");
+export type ScanState = {id?:string; path?:string; running:boolean; folders?:number; count?:number; success?:boolean; message?:string};
+export const scanPersonal = callable<[{provider:string; path:string; background:true}], ApiResponse<ScanState>>("scan_personal");
 export const installPersonal = callable<[{game_id:string}], ApiResponse<DownloadTask>>("install_personal");
 export const confirmShortcut = callable<[{request:string; appid:number; error:string}],ApiResponse<{accepted:boolean}>>("confirm_shortcut");
 
 export type SaveConflict = {title:string; appid:number; created_at:string; cloud_files:unknown[]};
 export const pendingSaves = callable<[],ApiResponse<{pending:Record<string,SaveConflict>}>>("cloud_save_get_pending");
 export const retryInstall = callable<[{task_id:string}],ApiResponse<DownloadTask>>("retry_install");
-export const scanProgress = callable<[{provider:string;cancel?:boolean}],ApiResponse<{running:boolean;folders:number;count:number}>>("scan_progress");
+export const scanProgress = callable<[{provider:string;cancel?:boolean}],ApiResponse<ScanState>>("scan_progress");
 export type StorageInfo = {root:string; free:number; total:number; device?:number; error?:string};
 export type Diagnostics = {install?:StorageInfo; download?:StorageInfo; engine:boolean; rust:boolean; http:boolean; journal:boolean; catalog:number; root:string; free:number; total:number; recovered:number};
 export const diagnostics = callable<[],ApiResponse<Diagnostics>>("ping");
