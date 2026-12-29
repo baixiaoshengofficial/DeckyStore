@@ -1,3 +1,4 @@
+mod navigation;
 use js_sys::{Function, Object, Promise, Reflect};
 use library::{
     catalog::{format_size, Group, Query},
@@ -20,9 +21,11 @@ fn set(obj: &JsValue, key: &str, value: &JsValue) -> Result<()> {
     Reflect::set(obj, &key.into(), value).map(|_| ())
 }
 fn call(obj: &JsValue, name: &str, args: &[JsValue]) -> Result<JsValue> {
-    let f = get(obj, name)?
-        .dyn_into::<Function>()
-        .map_err(|_| JsValue::from_str("Steam 接口不可用"))?;
+    let value = get(obj, name)?;
+    if !value.is_function() {
+        return Err("Steam 接口不可用".into());
+    }
+    let f = value.unchecked_into::<Function>();
     f.apply(obj, &args.iter().collect::<js_sys::Array>())
 }
 fn window() -> web_sys::Window {
@@ -58,6 +61,7 @@ struct App {
     shelves: Vec<Shelf>,
     groups: Vec<Group>,
     visible: usize,
+    scroll: i32,
     source: usize,
     favorites: BTreeSet<String>,
     shortcuts: BTreeMap<String, u32>,
@@ -79,19 +83,19 @@ const HTML: &str = r#"
 .dsr h2{color:#f4f8fc;font-size:19px;margin:2px 0 10px}.dsr small{font-size:11px;color:#99b2c7}.dsr header small{margin-left:auto;letter-spacing:1px;color:var(--mint)}
 .dsr input,.dsr button,.dsr select,.dsr a{border:1px solid #364b60;border-radius:7px;background:#1b3043;color:#f0f7ff;padding:7px;font:inherit;min-width:0;max-width:100%;text-decoration:none}
 .dsr input{width:100%;background:#0b1520;margin-bottom:8px}.dsr select{flex:1;font-size:12px}.dsr button,.dsr a{cursor:pointer;font-size:12px}
-.dsr :focus-visible{outline:2px solid #9deafa;outline-offset:1px}.dsr button:hover,.dsr a:hover{background:#345169}
+.dsr [data-pad],.dsr :focus-visible{outline:2px solid #9deafa;outline-offset:1px}.dsr button:hover,.dsr a:hover{background:#345169}
 .dsr button[aria-pressed=true],.dsr .primary{background:var(--mint);color:#082522;font-weight:650;border-color:transparent}
 .dsr section{padding:9px 0}.dsr nav button{flex:auto;padding:6px 4px}.dsr article{padding:11px 8px;border-top:1px solid #324456;overflow-wrap:anywhere}
 .dsr article strong{font-size:14px;display:block;margin:4px 0}.dsr article small{color:#83d9cd}.dsr article .line{margin-top:7px}
 .dsr .list{max-height:49vh;overflow-y:auto;overscroll-behavior:contain}.dsr .msg{color:#fed68f;overflow-wrap:anywhere}
 .dsr details{font-size:12px;padding:8px 0}.dsr summary{cursor:pointer}.dsr .count{margin:9px 0;color:#9ebbd2;font-size:12px}.dsr .more{width:100%}
 </style>
-<header><h2>游戏库</h2><small>RUST / α1</small></header>
+<header><h2>游戏库</h2><small>RUST / α2</small></header>
 <input class="query" type="search" placeholder="搜索全库 · 游戏名、分类、平台" aria-label="搜索全库">
 <nav><button data-source="0" aria-pressed="true">全部</button><button data-source="1">官方</button><button data-source="2">多网盘</button><button data-source="3">个人盘</button><button data-source="4">收藏</button></nav>
 <section class="line"><select class="platform" aria-label="平台"></select><select class="genre" aria-label="分类"></select><select class="size" aria-label="容量"><option value="0">不限容量</option><option value="1">≤ 1 GiB</option><option value="5">≤ 5 GiB</option><option value="20">≤ 20 GiB</option><option value="50">≤ 50 GiB</option></select></section>
-<details class="pair"><summary>连接本地 / 已挂载云盘</summary><p>启动 deckystore-host 后输入本次配对码。仅扫描你指定的目录。</p><input type="password" class="key" autocomplete="off" placeholder="32 位配对码"><button data-scan="1">扫描游戏</button></details>
-<div class="msg" role="status"></div><div class="count"></div><div class="list" tabindex="0"></div>
+<details class="pair"><summary>连接个人盘 · 需要本地服务</summary><p>先在掌机启动 deckystore-host，输入终端配对码。支持本地和已挂载目录中的 ROM、单 EXE 的 ZIP。</p><input type="password" class="key" autocomplete="off" placeholder="32 位配对码"><button data-scan="1">扫描游戏</button></details>
+<small>官方和多网盘提供分享链接，个人盘支持安装。</small><div class="msg" role="status"></div><div class="count"></div><div class="list" tabindex="0"></div>
 "#;
 impl App {
     fn text(&self, key: &str, value: &str) {
@@ -171,6 +175,7 @@ impl App {
         list.set_inner_html("");
         list.set_scroll_top(0);
         self.visible = 0;
+        self.scroll = 0;
         self.more()
     }
     fn more(&mut self) {
@@ -249,11 +254,12 @@ impl App {
         );
     }
     fn event(&mut self, e: Event) {
-        let Some(target) = e.target().and_then(|v| v.dyn_into::<Element>().ok()) else {
+        let Some(target) = e.target().and_then(|v| navigation::dom(v.into())) else {
             return;
         };
         match e.type_().as_str() {
             "scroll" => {
+                self.scroll = target.scroll_top();
                 if target.scroll_top() + target.client_height() + 80 >= target.scroll_height()
                     && self.visible < self.groups.len()
                 {
@@ -273,19 +279,29 @@ impl App {
                 }
                 return;
             }
-            "keydown" => {
-                let k = e.unchecked_into::<KeyboardEvent>();
-                if matches!(k.key().as_str(), "ArrowDown" | "ArrowUp")
-                    && target.tag_name() != "SELECT"
-                {
-                    let list = element(&self.root, ".list");
-                    let dy = if k.key() == "ArrowDown" { 112 } else { -112 };
-                    list.set_scroll_top(list.scroll_top() + dy);
-                    k.prevent_default();
-                }
-                return;
-            }
             _ => {}
+        }
+        if target.tag_name() == "A" {
+            if let Some(url) = target
+                .get_attribute("href")
+                .filter(|v| v.starts_with("https://"))
+            {
+                if get(&window(), "DFL")
+                    .and_then(|ui| get(&ui, "Navigation"))
+                    .and_then(|nav| call(&nav, "NavigateToExternalWeb", &[url.clone().into()]))
+                    .is_ok()
+                {
+                    e.prevent_default();
+                }
+                self.text(".msg", "如未跳转，可展开下方分享地址手动复制。");
+                if let Some(details) = target
+                    .next_element_sibling()
+                    .filter(|v| v.tag_name() == "DETAILS")
+                {
+                    let _ = details.set_attribute("open", "");
+                }
+            }
+            return;
         }
         let attr = |name| {
             target
@@ -329,7 +345,9 @@ impl App {
         } else if let Some(n) = attr("data-install") {
             let (i, j) = self.groups[n].items[0];
             let id = self.shelves[i].games[j].game_id.clone();
-            if i == 2 && !self.shortcuts.contains_key(&id) {
+            if self.shortcuts.contains_key(&id) {
+                self.text(".msg", "已注册，请在 Steam 库中查找该游戏");
+            } else if i == 2 {
                 self.request(Request::Install { id });
             }
         }
@@ -338,7 +356,7 @@ impl App {
         if self.pending {
             return;
         }
-        if self.token.len() != 32 {
+        if self.token.len() != 32 || !self.token.bytes().all(|v| v.is_ascii_hexdigit()) {
             self.text(".msg", "请输入本地服务的 32 位配对码");
             return;
         }
@@ -366,7 +384,7 @@ fn link(g: &Game, label: &str) -> String {
         return String::new();
     }
     format!(
-        "<a href='{}' target='_blank' rel='noopener noreferrer'>{}</a> {}",
+        "<a href='{}' target='_blank' rel='noopener noreferrer'>{}</a><details><summary>分享地址</summary><input aria-label='分享地址' readonly value='{0}'></details> {}",
         escape(&g.down_url),
         label,
         if g.pwd.is_empty() {
@@ -385,7 +403,8 @@ async fn run(key: &str, req: Request) -> Result<String> {
         .headers()
         .set("Authorization", &format!("Bearer {key}"))?;
     let response = JsFuture::from(window().fetch_with_request(&request))
-        .await?
+        .await
+        .map_err(|_| "无法连接本地服务。请确认 deckystore-host 正在运行，并检查本地网络权限。")?
         .dyn_into::<web_sys::Response>()?;
     let body = JsFuture::from(response.text()?)
         .await?
@@ -402,6 +421,12 @@ async fn run(key: &str, req: Request) -> Result<String> {
                 a.shelves[2] = Shelf::new(PERSONAL, games);
                 a.platforms();
                 element(&a.root, ".pair").remove_attribute("open").ok();
+                element(&a.root, ".query")
+                    .unchecked_into::<HtmlInputElement>()
+                    .set_value("");
+                element(&a.root, ".size")
+                    .unchecked_into::<HtmlSelectElement>()
+                    .set_value("0");
                 a.source = 3;
                 for n in 0..5 {
                     let _ = element(&a.root, &format!("[data-source='{n}']"))
@@ -413,7 +438,15 @@ async fn run(key: &str, req: Request) -> Result<String> {
         }
         Request::Install { id } => {
             let launch: Launch = serde_json::from_str(&body).map_err(|_| "安装返回无效")?;
-            let apps = get(&get(&window(), "SteamClient")?, "Apps")?;
+            with(|a| {
+                if let Some(game) = a.shelves[2].games.iter_mut().find(|g| g.game_id == id) {
+                    game.installed = true;
+                }
+                a.search()
+            });
+            let apps = get(&window(), "SteamClient")
+                .and_then(|c| get(&c, "Apps"))
+                .map_err(|_| "文件已安装。Steam 接口不可用，请稍后点击注册到 Steam。")?;
             let result = call(
                 &apps,
                 "AddShortcut",
@@ -423,9 +456,11 @@ async fn run(key: &str, req: Request) -> Result<String> {
                     launch.start.into(),
                     launch.options.clone().into(),
                 ],
-            )?;
+            )
+            .map_err(|_| "文件已安装，Steam 未接收注册请求，请检查快捷方式。")?;
             let appid = JsFuture::from(Promise::resolve(&result))
-                .await?
+                .await
+                .map_err(|_| "文件已安装，Steam 注册失败，请先检查快捷方式。")?
                 .as_f64()
                 .unwrap_or_default() as i64 as u32;
             if !(0x80000000..0xffffffff).contains(&appid) {
@@ -436,21 +471,32 @@ async fn run(key: &str, req: Request) -> Result<String> {
                 save("deckystore-rust-apps", &a.shortcuts);
                 a.search()
             });
+            let config_error = || {
+                JsValue::from_str(
+                    "快捷方式已创建，启动配置未完成。请检查 Steam 属性中的兼容工具和启动选项。",
+                )
+            };
             if !launch.tool.is_empty() {
                 let result = call(
                     &apps,
                     "SpecifyCompatTool",
                     &[appid.into(), launch.tool.into()],
-                )?;
-                JsFuture::from(Promise::resolve(&result)).await?;
+                )
+                .map_err(|_| config_error())?;
+                JsFuture::from(Promise::resolve(&result))
+                    .await
+                    .map_err(|_| config_error())?;
             }
             if !launch.options.is_empty() {
                 let result = call(
                     &apps,
                     "SetShortcutLaunchOptions",
                     &[appid.into(), launch.options.into()],
-                )?;
-                JsFuture::from(Promise::resolve(&result)).await?;
+                )
+                .map_err(|_| config_error())?;
+                JsFuture::from(Promise::resolve(&result))
+                    .await
+                    .map_err(|_| config_error())?;
             }
             let store = get(&window(), "appStore")?;
             if store.is_object() && get(&store, "GetAppOverviewByAppID")?.is_function() {
@@ -474,33 +520,44 @@ async fn run(key: &str, req: Request) -> Result<String> {
     }
 }
 fn mount(root: Element, data: &[u8]) -> Result<()> {
+    // Quick access hides by unmounting. Reattach the original view, preserving
+    // filter state, scroll position and a single set of event listeners.
+    let restored = APP.with_borrow(|a| a.as_ref().map(|app| (app.root.clone(), app.scroll)));
+    if let Some((view, scroll)) = restored {
+        root.append_child(&view)?;
+        element(&view, ".list").set_scroll_top(scroll);
+        return Ok(());
+    }
+    let view = root
+        .owner_document()
+        .ok_or("面板文档不可用")?
+        .create_element("div")?;
+    root.append_child(&view)?;
+    let root = view;
     root.set_class_name("dsr");
     root.set_inner_html(HTML);
     let handler = Closure::<dyn FnMut(Event)>::new(|e| with(|app| app.event(e))).into_js_value();
-    for ty in ["input", "change", "click", "keydown"] {
+    navigation::bind(&root)?;
+    for ty in ["input", "change", "click"] {
         root.add_event_listener_with_callback(ty, handler.unchecked_ref())?;
     }
     element(&root, ".list").add_event_listener_with_callback("scroll", handler.unchecked_ref())?;
     APP.with_borrow_mut(|state| -> Result<()> {
-        if let Some(app) = state {
-            app.root = root;
-            app.source = 0;
-        } else {
-            let [official, community]: [Shelf; 2] =
-                bincode::deserialize_from(flate2::read::GzDecoder::new(data))
-                    .map_err(|_| "目录加载失败")?;
-            *state = Some(App {
-                root,
-                shelves: vec![official, community, Shelf::new(PERSONAL, vec![])],
-                groups: vec![],
-                visible: 0,
-                source: 0,
-                favorites: load("deckystore-rust-favs"),
-                shortcuts: load("deckystore-rust-apps"),
-                pending: false,
-                token: String::new(),
-            });
-        }
+        let [official, community]: [Shelf; 2] =
+            bincode::deserialize_from(flate2::read::GzDecoder::new(data))
+                .map_err(|_| "目录加载失败")?;
+        *state = Some(App {
+            root,
+            shelves: vec![official, community, Shelf::new(PERSONAL, vec![])],
+            groups: vec![],
+            visible: 0,
+            scroll: 0,
+            source: 0,
+            favorites: load("deckystore-rust-favs"),
+            shortcuts: load("deckystore-rust-apps"),
+            pending: false,
+            token: String::new(),
+        });
         Ok(())
     })?;
     with(|a| {
@@ -514,7 +571,7 @@ pub fn plugin(react: JsValue, data: Vec<u8>) -> Result<JsValue> {
     let config = Object::new();
     let props = Object::new();
     let callback = Closure::<dyn FnMut(JsValue)>::new(move |node: JsValue| {
-        if let Ok(root) = node.dyn_into::<Element>() {
+        if let Some(root) = navigation::dom(node) {
             if let Err(err) = mount(root.clone(), &data) {
                 root.set_text_content(Some("无法加载目录"));
                 web_sys::console::error_1(&err)
@@ -526,7 +583,10 @@ pub fn plugin(react: JsValue, data: Vec<u8>) -> Result<JsValue> {
     set(
         &config,
         "content",
-        &call(&react, "createElement", &["div".into(), props.into()])?,
+        &navigation::wrapper(
+            &react,
+            call(&react, "createElement", &["div".into(), props.into()])?,
+        )?,
     )?;
     set(
         &config,
@@ -543,3 +603,6 @@ pub fn plugin(react: JsValue, data: Vec<u8>) -> Result<JsValue> {
     set(&config, "onDismount", &cleanup)?;
     Ok(config.into())
 }
+
+#[cfg(all(feature = "browser-check", target_arch = "wasm32"))]
+mod browser_check;

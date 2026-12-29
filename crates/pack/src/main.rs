@@ -95,7 +95,7 @@ export default ()=>plugin(SP_REACT,decode("{}"));
         STANDARD.encode(raw)
     ));
     let mut zip = ZipWriter::new(File::create(
-        output.join("DeckyStore-Rust-0.6.0-alpha.1.zip"),
+        output.join("DeckyStore-Rust-0.6.0-alpha.2.zip"),
     )?);
     for (path, bytes) in [
         ("plugin.json", fs::read("plugin.json")?),
