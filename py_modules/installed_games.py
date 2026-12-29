@@ -43,6 +43,7 @@ def save_installed_games(games: list[dict]):
         try:
             _json.dump(games, f, ensure_ascii=False, indent=2)
             f.flush()
+            os.fsync(f.fileno())
             os.replace(f.name, path)
         finally:
             Path(f.name).unlink(missing_ok=True)
@@ -105,6 +106,8 @@ def validate_games(games: list[dict]) -> list[dict]:
         install_dir = str(g.get("install_dir", ""))
         # 目录不存在 → 跳过
         if not install_dir or not os.path.isdir(install_dir):
+            if g.get("moved_to") and g.get("previous_dir") and os.path.islink(install_dir):
+                valid.append(dict(g,offline=True))
             continue
         # 目录为空 → 跳过
         try:
@@ -396,11 +399,9 @@ async def handle_list_installed_games(
     # 补全旧数据的 platform 字段
     games = ensure_platform_field(games)
 
-    # 过滤无效目录（已被手动删除的）
-    games = validate_games(games)
-
-    # 修复 steam_appid=0 的游戏（从 shortcuts.vdf 反查真实 appid）
+    # Repair on the complete record set. Offline disks must survive a write-back.
     games = _repair_missing_appids(games)
+    games = validate_games(games)
 
     return {"status": "success", "data": {"games": games}}
 
@@ -432,6 +433,8 @@ async def handle_uninstall_game(
         import asyncio,shutil
         await asyncio.to_thread(shutil.rmtree,moved)
         link.unlink()
+    elif install_dir and not os.path.isdir(install_dir):
+        return {"status":"error","message":"安装盘离线或游戏目录缺失，保留安装记录和快捷方式"}
     elif install_dir and os.path.isdir(install_dir):
         import asyncio
         import shutil

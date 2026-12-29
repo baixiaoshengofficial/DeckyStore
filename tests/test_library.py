@@ -79,7 +79,7 @@ async def test_scan_paged_nested_and_install(monkeypatch, tmp_path):
 
 @pytest.mark.asyncio
 async def test_tianyi_folder_and_pagination(monkeypatch):
-    async def listing(auth, folder, page):
+    async def listing(auth, folder, page, client):
         if folder=="-11":
             return [("42","Games",True,0)]
         assert folder=="42"

@@ -1050,6 +1050,9 @@ class Plugin:
         self._install_jobs = set()
         self._save_lock = asyncio.Lock()
         self._maintenance_lock = asyncio.Lock()
+        self._transfer = None
+        self._transfer_task = None
+        self._transfer_error = ""
         self._last_save_event = {}
         self._personal = {}
         self._personal_lock = asyncio.Lock()
@@ -1153,6 +1156,13 @@ class Plugin:
         sd = _state_dir()
         os.makedirs(sd, exist_ok=True)
 
+        from game_maintenance import recover_switch
+        try:
+            await asyncio.to_thread(recover_switch,sd)
+        except Exception as exc:
+            self._transfer_error = "迁移记录未恢复，请检查 move_switch.json"
+            decky.logger.error("迁移记录未恢复: %s",exc)
+
         try:
             self._journal = TaskJournal(sd)
             self._downloads = self._journal.load()
@@ -1248,6 +1258,9 @@ class Plugin:
         job.add_done_callback(finished)
 
     async def _unload(self):
+        if self._transfer_task and not self._transfer_task.done():
+            self._transfer.cancel()
+            await asyncio.shield(self._transfer_task)
         self._checkpoint()
         scans = list(self._scans.values())
         for job in scans:
@@ -3808,12 +3821,30 @@ class Plugin:
         games = await asyncio.to_thread(merged_games, native)
         return _ok({"games": games})
 
+    async def _run_transfer(self, job, folder):
+        from game_maintenance import perform
+        try:
+            async with self._maintenance_lock, self._save_lock:
+                message=await asyncio.to_thread(perform,job.status["game_id"],"move",folder,
+                                                _state_dir(),self._install_base(),job)
+            job.report(running=False,cancellable=False,success=True,phase=message)
+        except Exception as exc:
+            job.report(running=False,cancellable=False,success=False,phase=str(exc) or "迁移失败")
+
     async def game_tools(self,payload):
         from installed_games import find_by_game_id
         from game_maintenance import perform
         from save_safety import history,restore_history
         gid=payload.get("game_id")
         action=payload.get("action")
+        if action in ("status","cancel","dismiss"):
+            transfer=self._transfer
+            if (action=="dismiss" and transfer and transfer.status["game_id"]==gid
+                    and not transfer.snapshot()["running"]):
+                transfer=self._transfer=None
+            if action=="cancel" and transfer and transfer.status["game_id"]==gid:
+                transfer.cancel()
+            return _ok({"transfer":transfer.snapshot() if transfer else None, "message":self._transfer_error})
         if not find_by_game_id(gid):
             return _err("未找到主库游戏")
         if action=="history":
@@ -3822,12 +3853,24 @@ class Plugin:
             return _err("已有维护或同步任务")
         if any(t.get("import_status")!="complete" and t.get("status")!="failed" for t in self._downloads.values()):
             return _err("请先完成下载与导入")
+        if self._transfer_error:
+            return _err(self._transfer_error)
+        if action=="move":
+            from game_maintenance import Transfer
+            if self._transfer_task and not self._transfer_task.done():
+                return _err("已有迁移任务")
+            job=self._transfer=Transfer(gid)
+            self._transfer_task=asyncio.create_task(self._run_transfer(job,payload.get("folder","")))
+            await asyncio.sleep(0)
+            return _ok({"transfer":job.snapshot()})
         async with self._maintenance_lock, self._save_lock:
             try:
                 if action=="restore":
                     count=await restore_history(_state_dir(),gid,payload.get("snapshot",""))
                     return _ok({"message":f"已恢复 {count} 个文件"})
                 message=await asyncio.to_thread(perform,gid,action,payload.get("folder",""),_state_dir(),self._install_base())
+                if self._transfer and self._transfer.status["game_id"]==gid:
+                    self._transfer=None
                 return _ok({"message":message})
             except Exception as exc:
                 return _err(str(exc))
@@ -3840,7 +3883,10 @@ class Plugin:
             game_id = str(payload.get("game_id", game_id) or "")
         if game_id.startswith("classic:"):
             return await self.classic_uninstall_tianyi_installed_game({"game_id": game_id[8:]})
-        return await handle_uninstall_game(game_id, install_root=self._install_base())
+        if self._transfer_error:
+            return _err(self._transfer_error)
+        async with self._maintenance_lock:
+            return await handle_uninstall_game(game_id, install_root=self._install_base())
 
     async def installed_shortcut_appids(self):
         """已安装游戏的 Steam shortcut AppID 集合。

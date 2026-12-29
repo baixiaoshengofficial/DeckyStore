@@ -350,7 +350,7 @@ export const readLog = callable<
 /* ── 已安装游戏 ── */
 
 export interface InstalledGame {
-  managed?:boolean; moved_to?:string; previous_dir?:string; version?:string; available_version?:string;
+  offline?:boolean; managed?:boolean; moved_to?:string; previous_dir?:string; version?:string; available_version?:string;
   classic?: boolean;
   game_id: string;
   title: string;
@@ -408,7 +408,8 @@ export const diagnostics = callable<[],ApiResponse<Diagnostics>>("ping");
 export const promoteDownload=callable<[{task_id:string}],ApiResponse<{count:number}>>("promote_download");
 export const renewDownload=callable<[{task_id:string}],ApiResponse<DownloadTask>>("renew_download");
 
+export type TransferState={game_id:string;running:boolean;cancellable:boolean;done:number;total:number;phase:string;success?:boolean};
 export type BackupRow={id:string;created:number;count:number};
 export const gameTools=callable<[{game_id:string;action:string;folder?:string;snapshot?:string}],
-  ApiResponse<{message?:string;history?:BackupRow[]}>>("game_tools");
+  ApiResponse<{message?:string;history?:BackupRow[];transfer?:TransferState}>>("game_tools");
 export const rollbackPlugin=callable<[],ApiResponse<{message:string}>>("classic_rollback_plugin");

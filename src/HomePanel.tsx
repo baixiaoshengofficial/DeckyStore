@@ -1,4 +1,4 @@
-import {GameTools} from "./GameTools";
+import {GameTools,TransferPanel,requireStopped} from "./GameTools";
 import {DevicePanel,SaveConflicts} from "./DevicePanel";
 import { toaster } from "@decky/api";
 /* ═══════════════════════════════════════════
@@ -6,7 +6,7 @@ import { toaster } from "@decky/api";
    ═══════════════════════════════════════════ */
 
 import {
-  ButtonItem,
+  ButtonItem, TextField,
   PanelSection,
   PanelSectionRow,
   Navigation,
@@ -24,7 +24,7 @@ import { onDownloadChange, getDownloadQueue } from "./downloadStore";
 import type { DownloadTask, InstalledGame } from "./api";
 import { useLoginState } from "./loginState";
 import { getDownloadPoller } from "./downloadPoller";
-import { listInstalledGames, uninstallGame } from "./api";
+import { gameTools,type TransferState,listInstalledGames, uninstallGame } from "./api";
 import { getLibraryFocusClassName } from "./library/GameCard";
 
 import { ClassicPanel, CLASSIC_SETTINGS } from "./classic";
@@ -90,19 +90,56 @@ function PreviewTab() {
   const [games, setGames] = useState<InstalledGame[]>([]);
   const [loading, setLoading] = useState(true);
   const [tools,showTools]=useState("");
-  const [uninstallTarget, setUninstallTarget] = useState<InstalledGame | null>(null);
+  const [transfer,setTransfer]=useState<TransferState>();
+  const [query,search]=useState("");
+  const [error,setError]=useState("");
+  const [revision,check]=useState(0);
+  const [transferError,showError]=useState("");
+  const filtered=useMemo(()=>{
+    const keyword=query.trim().toLowerCase();
+    return games.filter(g=>!keyword||String(g.title||g.game_id).toLowerCase().includes(keyword));
+  },[games,query]);
 
   const loadGames = useCallback(async () => {
     setLoading(true);
     try {
       const r = await listInstalledGames();
-      setGames(r?.data?.games ?? []);
-    } catch {} finally {
+      if(r.status!=="success"||!r.data)throw Error(r.message||"游戏列表加载失败");
+      setGames(r.data.games);setError("");
+    } catch(e:any) {setError(e.message||"游戏列表加载失败");} finally {
       setLoading(false);
     }
   }, []);
 
-  useEffect(() => { loadGames(); }, [loadGames]);
+  useEffect(() => { void loadGames(); }, [loadGames]);
+  useEffect(()=>{
+    let live=true;
+    let timer:ReturnType<typeof setTimeout>;
+    let running=revision>0;
+    async function poll(){
+      try{
+        const r=await gameTools({game_id:"",action:"status"});
+        if(!live)return;
+        if(r.status!=="success"||!r.data)throw Error("状态不可用");
+        const next=r.data.transfer;
+        showError(r.data.message||"");
+        setTransfer(next);
+        if(next?.running){
+          running=true; timer=setTimeout(poll,750);
+        }else if(running&&next){
+          toaster.toast({title:"游戏迁移",body:next.phase});
+          await loadGames();
+        }
+      }catch{
+        if(live){
+          showError("暂时无法读取迁移状态，正在重试");
+          timer=setTimeout(poll,2500);
+        }
+      }
+    }
+    void poll();
+    return ()=>{live=false;clearTimeout(timer);};
+  },[revision,loadGames]);
 
   const handleLaunch = (steam_appid: number) => {
     // steam_appid=0 表示没有关联的 Steam 快捷方式，无法启动
@@ -136,6 +173,7 @@ function PreviewTab() {
 
   const handleUninstall = async (target: InstalledGame) => {
     try {
+      await requireStopped(target);
       const result = await uninstallGame({game_id:target.game_id});
       if (result.status !== "success") throw new Error(result.message || "卸载失败");
       if (target.steam_appid) {
@@ -148,7 +186,9 @@ function PreviewTab() {
   };
 
   const openUninstallConfirm = (target: InstalledGame) => {
-    setUninstallTarget(target);
+    if(target.previous_dir){
+      toaster.toast({title:"尚有迁移副本",body:"请在管理中先撤销迁移或清理旧副本"});return;
+    }
     const close = showModal(
       <ConfirmModal
         strTitle="确认卸载"
@@ -171,11 +211,12 @@ function PreviewTab() {
     );
   }
 
-  if (games.length === 0) {
+  if (!games.length && !error && !transferError && !transfer) {
     return (
       <div className="freedeck-home-tab-pane">
         <div style={{ padding: "40px 16px", color: "#8b929a", fontSize: 13, textAlign: "center" }}>
-          还没有已安装游戏 · 在游戏库中安装游戏后将在此处显示
+          暂无可用游戏，请检查存储设备
+          <ButtonItem layout="below" onClick={()=>void loadGames()}>重新扫描安装记录</ButtonItem>
         </div>
       </div>
     );
@@ -188,14 +229,30 @@ function PreviewTab() {
         .nf-installed-card:focus-visible{outline:3px solid #6bddff}
       `}</style>
       <div style={{ padding: "0 16px 16px", overflow: "visible" }}>
-        {games.map((game) => (
+        {transfer&&<TransferPanel title={games.find(g=>g.game_id===transfer.game_id)?.title||"游戏"} state={transfer}/>}
+        {transfer&&!transfer.running&&<ButtonItem layout="below" onClick={async()=>{
+          try{
+            const r=await gameTools({game_id:transfer.game_id,action:"dismiss"});
+            if(r.status==="success")setTransfer(r.data?.transfer);
+          }catch{showError("无法清除迁移提示，请稍后重试");}
+        }}>关闭迁移提示</ButtonItem>}
+        {(transferError||error)&&<div role="alert">{transferError||error}</div>}
+        {games.length>0&&<TextField label={"搜索已安装 · "+games.length+" 款"} value={query} bShowClearAction onChange={(e:any)=>search(e.target.value)}/>}
+        <ButtonItem layout="below" onClick={()=>void loadGames()}>刷新安装记录</ButtonItem>
+        {query.trim()&&!filtered.length&&<div role="status">未找到匹配的已安装游戏</div>}
+        {filtered.map((game) => (
           <div key={game.game_id}>
           <Focusable
             className="nf-installed-card"
             focusClassName={getLibraryFocusClassName() || undefined}
-            onOKButton={() => handleLaunch(game.steam_appid)}
-            onOKActionDescription="启动游戏"
-            onSecondaryButton={() => openUninstallConfirm(game)}
+            onOKButton={()=>{
+              if(game.offline||transfer?.running&&transfer.game_id===game.game_id){
+                toaster.toast({title:game.title,body:game.offline?"请连接迁移目标盘或撤销迁移":"迁移期间暂停启动"});return;
+              }
+              handleLaunch(game.steam_appid);
+            }}
+            onOKActionDescription={game.offline?"检查存储设备":"启动游戏"}
+            onSecondaryButton={transfer?.running||game.offline?undefined:()=>openUninstallConfirm(game)}
             onSecondaryActionDescription="卸载游戏"
             style={{
               display: "flex", alignItems: "flex-start",
@@ -228,6 +285,7 @@ function PreviewTab() {
               }}>{game.title}</div>
               <div style={{ fontSize: 12, color: "#8b929a", marginTop: 4 }}>
                 {game.classic && "多网盘 · "}下载量 {formatGameSize(game.size_bytes)} {game.version&&" · "+game.version}
+                {game.offline&&<div style={{color:"#ffcf82"}}>目标盘离线 · 可撤销迁移</div>}
                 {game.available_version&&<div style={{color:"#86eac8"}}>目录新版 {game.available_version}</div>}
               </div>
             </div>
@@ -235,7 +293,7 @@ function PreviewTab() {
           {!game.classic&&<ButtonItem layout="below" onClick={()=>showTools(tools===game.game_id?"":game.game_id)}>
             {tools===game.game_id?"收起管理":"管理游戏与存档"}
           </ButtonItem>}
-          {tools===game.game_id&&<GameTools game={game} refresh={loadGames}/>}
+          {tools===game.game_id&&!transfer?.running&&<GameTools game={game} refresh={async()=>{if(transfer?.game_id===game.game_id)setTransfer(undefined);await loadGames();}} started={t=>{setTransfer(t);check(n=>n+1);}}/>}
           </div>
         ))}
       </div>
@@ -249,7 +307,7 @@ function PreviewTab() {
 
 function AboutTab() {
   return (
-    <PanelSection title="DeckyStore 0.4.0 · 真机测试">
+    <PanelSection title="DeckyStore 0.4.1 · 真机测试">
       <DevicePanel/>
       <PanelSectionRow>
         <div style={{fontSize:14, color:"#cbd9e5", lineHeight:1.55}}>
