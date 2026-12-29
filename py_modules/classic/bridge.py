@@ -41,6 +41,11 @@ class ClassicBridge:
 def _endpoint(name):
     async def invoke(self, *args, **kwargs):
         try:
+            if name in ("rollback_plugin","start_plugin_release_download") and (
+                self._maintenance_lock.locked() or self._save_lock.locked() or self._scans or
+                any(t.get("status")!="failed" and t.get("import_status")!="complete" for t in self._downloads.values())
+            ):
+                raise ValueError("请完成主库任务、扫描和存档同步后再更新")
             if hasattr(Updates, name):
                 target = self._classic._updates
             else:

@@ -4,7 +4,7 @@
 
 import { useNextPage, usePages } from "./library/usePages";
 import {CloudScan} from "./library/CloudScan";
-import { installPersonal } from "./api";
+import { listCatalog, installPersonal } from "./api";
 import { searchCommunity } from "./classic";
 import { Navigation, Tabs, SteamSpinner, Focusable, TextField, DropdownItem, ButtonItem, PanelSection } from "@decky/ui";
 import { toaster } from "@decky/api";
@@ -513,12 +513,12 @@ function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
   onInitialFocused: () => void;
 }) {
   const [emuShelves, setEmuShelves] = useState<{ platform: string; title: string; items: CatalogItem[] }[]>([]);
-  const shuffled = useMemo(() => [...games].sort(() => Math.random() - 0.5), [games]);
+  const shuffled = games;
   const shelfRegistry = useRef<Map<number, ShelfRow>>(new Map());
 
   const allShelves = useMemo(() => {
     const list: { id: number; title: string; items: CatalogItem[] }[] = [
-      { id: 0, title: "智能推荐", items: shuffled },
+      { id: 0, title: "发现游戏", items: shuffled },
     ];
     emuShelves.forEach((s, i) => {
       list.push({ id: i + 1, title: s.title, items: s.items });
@@ -603,6 +603,14 @@ function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
       }));
     };
     (async () => {
+      try {
+        const small=await listCatalog({source:"官方",max_bytes:1073741824,page_size:20});
+        if(alive&&small.data?.items.length){
+          results.push({platform:"small",title:"轻量游戏 · 下载不超过 1 GiB",items:small.data.items});
+          setEmuShelves([...results]);
+        }
+      } catch {}
+      if(!alive)return;
       await fetchBatch(EMU_SHELVES.slice(0, 3)); if (!alive) return;
       await new Promise(r => setTimeout(r, 200));
       await fetchBatch(EMU_SHELVES.slice(3, 6)); if (!alive) return;
@@ -615,6 +623,10 @@ function HomeTab({ games, onOpen, initialFocus, onInitialFocused }: {
   return (
     <div style={{ paddingBottom: 40 }}>
 
+      <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",padding:"12px 16px",margin:"8px 0 14px",background:"linear-gradient(100deg,#163d59,#10212f)",borderLeft:"4px solid #67d9ff"}}>
+        <strong style={{fontSize:20,letterSpacing:0.6}}>DeckyStore</strong>
+        <span style={{fontSize:14,color:"#bce5fd"}}>按平台浏览 · 在搜索页筛选下载量</span>
+      </div>
       {allShelves.map(shelf => (
         <HomeShelfRow
           key={shelf.id} rowId={shelf.id} title={shelf.title} items={shelf.items}

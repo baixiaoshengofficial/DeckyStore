@@ -75,7 +75,7 @@ async def read_dir(provider, auth, parent):
     raise ValueError("目录过大，请选择子目录")
 
 
-async def scan(provider, auth, path, progress=None):
+async def scan(provider, auth, path, progress=None, previous=None):
     root = "-11" if provider == "天翼" else "/"
     parts = [p for p in path.strip().split("/") if p]
     for part in parts:
@@ -101,11 +101,17 @@ async def scan(provider, auth, path, progress=None):
             if folder:
                 pending.append((key, full))
                 continue
+            gid = "personal_" + hashlib.sha256(f"{provider}/{key}/{full}".encode()).hexdigest()[:24]
+            old = previous.get(gid) if previous else None
+            if old and old.get("size_bytes")==size and old.get("parent")==parent:
+                index[gid] = old
+                if progress is not None:
+                    progress["reused"]=progress.get("reused",0)+1
+                continue
             match = identify(full)
             if not match:
                 continue
             platform, title = match
-            gid = "personal_" + hashlib.sha256(f"{provider}/{key}/{full}".encode()).hexdigest()[:24]
             index[gid] = dict(game_id=gid, title=title, file_name=name, platform=platform, size_bytes=size,
                               origin="我的云盘", server=provider, category_parent=base, remote_id=key, parent=parent)
     return index
@@ -116,6 +122,8 @@ def session_key(auth):
 
 
 async def credentials(plugin, provider):
+    if provider in ("本地/NAS","WebDAV"):
+        return provider
     if provider == "百度":
         service = (await plugin._classic.service())._get_tianyi_service()
         return await service._ensure_baidu_openapi_access_token()
@@ -124,7 +132,10 @@ async def credentials(plugin, provider):
     raise ValueError("未知网盘")
 
 
-async def install(plugin, item, auth):
+async def install(plugin, item, auth, previous=None):
+    if item["server"]=="本地/NAS":
+        from source_index import install_local
+        return install_local(plugin,item)
     if not plugin._engine or not plugin._engine.ready:
         raise ValueError("下载引擎尚未就绪")
     gid, name, size = item["game_id"], item["file_name"], item["size_bytes"]
@@ -133,7 +144,9 @@ async def install(plugin, item, auth):
         raise ValueError("已在任务列表中")
     if os.path.lexists(os.path.join(plugin._install_base(), gid)):
         raise ValueError("游戏目录已存在，请先核对已安装列表")
-    if item["server"] == "百度":
+    if item["server"]=="WebDAV":
+        url=item["remote_id"]
+    elif item["server"] == "百度":
         from classic.baidu_openapi_client import fetch_baidu_openapi_download_url
         url = await fetch_baidu_openapi_download_url(access_token=auth, share_ctx={}, file_id=item["remote_id"])
     else:
@@ -153,7 +166,10 @@ async def install(plugin, item, auth):
     if not url.startswith("https://"):
         raise ValueError("未取得下载链接")
     directory = os.path.join(plugin._get_dl_dir(), gid)
-    if os.path.islink(directory) or os.path.lexists(os.path.join(directory, name)):
+    target = os.path.join(directory,name)
+    continuing = (previous and previous.get("file_path")==target and os.path.isfile(target+".aria2")
+                  and not os.path.islink(target+".aria2"))
+    if os.path.islink(directory) or (os.path.lexists(target) and not continuing):
         raise ValueError("下载文件已存在，请先核对本地文件")
     os.makedirs(directory, exist_ok=True)
     gids, root, estimate = await plugin._queue_game(

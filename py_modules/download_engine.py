@@ -94,6 +94,22 @@ class Aria2Rpc:
             raise RuntimeError(f"aria2 RPC error: {msg}")
         return data.get("result")
 
+    async def configure(self, parallel, mib):
+        if parallel not in range(1,7) or mib not in range(0,1025):
+            raise ValueError("并发数或限速设置超出范围")
+        await self.call("aria2.changeGlobalOption", [{
+            "max-concurrent-downloads":str(parallel),
+            "max-overall-download-limit":str(mib*1024**2)}])
+
+    async def promote(self, gids):
+        moved = 0
+        for gid in reversed(gids):
+            if (await self.tell_status(gid)).get("status") == "waiting":
+                await self.call("aria2.changePosition", [gid,0,"POS_SET"])
+                moved += 1
+        await self.save_session()
+        return moved
+
     async def health(self) -> bool:
         try:
             await self.call("aria2.getVersion")

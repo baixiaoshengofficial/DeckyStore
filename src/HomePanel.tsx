@@ -1,3 +1,4 @@
+import {GameTools} from "./GameTools";
 import {DevicePanel,SaveConflicts} from "./DevicePanel";
 import { toaster } from "@decky/api";
 /* ═══════════════════════════════════════════
@@ -60,16 +61,17 @@ function ActionsTab({ login, loading, onLogin, dlQueue }: {
         <strong>天翼云盘</strong><small>{loginText}</small>
       </div>
       <SaveConflicts/>
+      {dlQueue.length>0&&<DownloadStack tasks={dlQueue}/>}
       <h3>浏览与安装</h3>
       <ButtonItem layout="below" onClick={() => open(LIBRARY_ROUTE)}><FaLayerGroup />游戏库</ButtonItem>
-      <ButtonItem layout="below" onClick={() => open(CLOUD_ROUTE)}><FaCloud />我的云盘 · 扫描与安装</ButtonItem>
+      <ButtonItem layout="below" onClick={() => open(CLOUD_ROUTE)}><FaCloud />云盘、本地与 NAS</ButtonItem>
       {!loading && !loggedIn && <ButtonItem layout="below" onClick={onLogin}><FaSignInAlt />登录天翼云盘</ButtonItem>}
       <ButtonItem layout="below" onClick={() => open(SETTINGS_ROUTE)}><FaCog />下载与模拟器设置</ButtonItem>
       <h3>社区与多网盘</h3>
       <ButtonItem layout="below" onClick={() => open(COMMUNITY_ROUTE)}><FaCloud />社区分享与投稿</ButtonItem>
       <ButtonItem layout="below" onClick={() => open(CLASSIC_SETTINGS)}><FaCog />网盘授权与云存档</ButtonItem>
       <p style={{fontSize:13, lineHeight:1.5, color:"#bfd2e3"}}>多网盘任务与登录独立管理。打开「多网盘」查看下载、安装和历史记录。</p>
-      {dlQueue.length > 0 && <><h3>游戏库任务 · {dlQueue.length}</h3><DownloadStack tasks={dlQueue} /></>}
+
     </div>
   );
 }
@@ -87,6 +89,7 @@ function formatGameSize(bytes: number): string {
 function PreviewTab() {
   const [games, setGames] = useState<InstalledGame[]>([]);
   const [loading, setLoading] = useState(true);
+  const [tools,showTools]=useState("");
   const [uninstallTarget, setUninstallTarget] = useState<InstalledGame | null>(null);
 
   const loadGames = useCallback(async () => {
@@ -186,8 +189,8 @@ function PreviewTab() {
       `}</style>
       <div style={{ padding: "0 16px 16px", overflow: "visible" }}>
         {games.map((game) => (
+          <div key={game.game_id}>
           <Focusable
-            key={game.game_id}
             className="nf-installed-card"
             focusClassName={getLibraryFocusClassName() || undefined}
             onOKButton={() => handleLaunch(game.steam_appid)}
@@ -224,10 +227,16 @@ function PreviewTab() {
                 whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis",
               }}>{game.title}</div>
               <div style={{ fontSize: 12, color: "#8b929a", marginTop: 4 }}>
-                {game.classic && "多网盘 · "}占用 {formatGameSize(game.size_bytes)}
+                {game.classic && "多网盘 · "}下载量 {formatGameSize(game.size_bytes)} {game.version&&" · "+game.version}
+                {game.available_version&&<div style={{color:"#86eac8"}}>目录新版 {game.available_version}</div>}
               </div>
             </div>
           </Focusable>
+          {!game.classic&&<ButtonItem layout="below" onClick={()=>showTools(tools===game.game_id?"":game.game_id)}>
+            {tools===game.game_id?"收起管理":"管理游戏与存档"}
+          </ButtonItem>}
+          {tools===game.game_id&&<GameTools game={game} refresh={loadGames}/>}
+          </div>
         ))}
       </div>
 
@@ -240,7 +249,7 @@ function PreviewTab() {
 
 function AboutTab() {
   return (
-    <PanelSection title="DeckyStore 0.3.2 · 真机测试">
+    <PanelSection title="DeckyStore 0.4.0 · 真机测试">
       <DevicePanel/>
       <PanelSectionRow>
         <div style={{fontSize:14, color:"#cbd9e5", lineHeight:1.55}}>

@@ -68,6 +68,7 @@ export type StorageMount = {
 };
 
 export type SettingsData = {
+  speed_mib?:number; parallel?:number;
   download_path: string;
   install_path: string;
   auto_delete_after_install: boolean;
@@ -282,6 +283,7 @@ export interface DownloadTask {
   file_name: string; file_size: number; status: string;
   progress: number; speed: number; completed: number; total: number;
   error: string;
+  cancel_pending?:boolean; file_names?:string[];
   // 自动解压
   extract_task_id?: string;
   extract_status?: string;    // "running" | "complete" | "failed"
@@ -348,6 +350,7 @@ export const readLog = callable<
 /* ── 已安装游戏 ── */
 
 export interface InstalledGame {
+  managed?:boolean; moved_to?:string; previous_dir?:string; version?:string; available_version?:string;
   classic?: boolean;
   game_id: string;
   title: string;
@@ -390,14 +393,22 @@ export const playLaterRemove = callable<
 export const PAGE_SIZE = 30;
 
 export type ScanState = {id?:string; path?:string; running:boolean; folders?:number; count?:number; success?:boolean; message?:string};
-export const scanPersonal = callable<[{provider:string; path:string; background:true}], ApiResponse<ScanState>>("scan_personal");
+export const scanPersonal = callable<[{provider:string; path:string; mode?:string; background:true}], ApiResponse<ScanState>>("scan_personal");
 export const installPersonal = callable<[{game_id:string}], ApiResponse<DownloadTask>>("install_personal");
 export const confirmShortcut = callable<[{request:string; appid:number; error:string}],ApiResponse<{accepted:boolean}>>("confirm_shortcut");
 
 export type SaveConflict = {title:string; appid:number; created_at:string; cloud_files:unknown[]};
 export const pendingSaves = callable<[],ApiResponse<{pending:Record<string,SaveConflict>}>>("cloud_save_get_pending");
 export const retryInstall = callable<[{task_id:string}],ApiResponse<DownloadTask>>("retry_install");
-export const scanProgress = callable<[{provider:string;cancel?:boolean}],ApiResponse<ScanState>>("scan_progress");
+export const scanProgress = callable<[{provider:string;cancel?:boolean;clear?:boolean}],ApiResponse<ScanState>>("scan_progress");
 export type StorageInfo = {root:string; free:number; total:number; device?:number; error?:string};
 export type Diagnostics = {install?:StorageInfo; download?:StorageInfo; engine:boolean; rust:boolean; http:boolean; journal:boolean; catalog:number; root:string; free:number; total:number; recovered:number};
 export const diagnostics = callable<[],ApiResponse<Diagnostics>>("ping");
+
+export const promoteDownload=callable<[{task_id:string}],ApiResponse<{count:number}>>("promote_download");
+export const renewDownload=callable<[{task_id:string}],ApiResponse<DownloadTask>>("renew_download");
+
+export type BackupRow={id:string;created:number;count:number};
+export const gameTools=callable<[{game_id:string;action:string;folder?:string;snapshot?:string}],
+  ApiResponse<{message?:string;history?:BackupRow[]}>>("game_tools");
+export const rollbackPlugin=callable<[],ApiResponse<{message:string}>>("classic_rollback_plugin");

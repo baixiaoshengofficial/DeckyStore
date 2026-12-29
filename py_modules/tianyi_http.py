@@ -23,13 +23,51 @@ from aiohttp import web
 _LOGGER = logging.getLogger("NewFreedeck")
 
 
-def _write_cover_disk(path: Path, data: bytes) -> None:
-    """线程池安全地将封面数据写入磁盘。"""
-    with open(path, "wb") as f:
-        f.write(data)
+MAX_COVER = 8 * 1024**2
+DISK_BUDGET = 256 * 1024**2
 
 
-# ── 封面缓存 ─────────────────────────────
+def image_type(body):
+    if body.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if body.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if body.startswith(b"RIFF") and body[8:12] == b"WEBP":
+        return "image/webp"
+    if body.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if body[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+
+
+def _write_cover_disk(path, data):
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
+        try:
+            f.write(data)
+            f.close()
+            os.replace(f.name, path)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
+def trim_covers(base, budget=DISK_BUDGET):
+    import re
+    files = []
+    for path in base.glob("??/*"):
+        if (path.parent.is_symlink() or path.is_symlink() or not path.is_file()
+                or not re.fullmatch("[a-f0-9]{32}", path.name) or path.parent.name != path.name[:2]):
+            continue
+        stat = path.stat()
+        files.append((stat.st_mtime, path, stat.st_size))
+    total = sum(size for _,_,size in files)
+    for _, path, size in sorted(files):
+        if total <= budget:
+            break
+        path.unlink(missing_ok=True)
+        total -= size
+    return total
+
 
 class CoverCache:
     """LRU 内存缓存：存储封面图片字节 + content-type。"""
@@ -49,8 +87,10 @@ class CoverCache:
 
     def set(self, key: str, data: bytes, content_type: str):
         if key in self._store:
-            _, old_ct, _ = self._store[key]
-            self._cur_bytes -= len(data)
+            old, _, _ = self._store.pop(key)
+            self._cur_bytes -= len(old)
+        if len(data) > self._max_bytes or self._max_items <= 0:
+            return
         size = len(data)
         while (len(self._store) >= self._max_items or
                self._cur_bytes + size > self._max_bytes) and self._store:
@@ -90,6 +130,9 @@ class TianyiHttpRoutes:
         self._qr = qr_login_manager
         self._cover_session: Any = None   # 共享 aiohttp ClientSession（连接池）
         self._cover_cache = CoverCache()
+        self._pending = {}
+        self._writes = 0
+        self._slots = asyncio.Semaphore(6)
         self._cover_disk_dir: Path | None = None
 
     @staticmethod
@@ -115,8 +158,6 @@ class TianyiHttpRoutes:
         if self._cover_session is None or self._cover_session.closed:
             import aiohttp, ssl
             ssl_ctx = ssl.create_default_context()
-            ssl_ctx.check_hostname = False
-            ssl_ctx.verify_mode = ssl.CERT_NONE
             conn = aiohttp.TCPConnector(
                 limit=20, limit_per_host=8, ttl_dns_cache=300,
                 ssl=ssl_ctx,
@@ -128,6 +169,7 @@ class TianyiHttpRoutes:
 
     def setup(self, app: web.Application) -> None:
         """注册所有路由到 aiohttp app。"""
+        app.on_cleanup.append(self._close)
         app.router.add_get("/login_bridge.html", self._handle_login_bridge)
         app.router.add_get("/login_bridge.js", self._handle_login_bridge_js)
         app.router.add_post("/api/tianyi/login/check", self._handle_login_check)
@@ -238,50 +280,75 @@ class TianyiHttpRoutes:
 
     # ── 封面代理 ──────────────────────────
 
-    async def _handle_cover_proxy(self, request: web.Request) -> web.Response:
-        """代理封面图片 — 内存缓存 → 磁盘缓存 → 源站回源。"""
-        url = request.query.get("url", "")
-        if not url or not url.startswith("http"):
-            return web.Response(text="bad url", status=400)
+    async def _close(self, app):
+        jobs = list(self._pending.values())
+        for job in jobs:
+            job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        if self._cover_session:
+            await self._cover_session.close()
 
-        cache_headers = {"Cache-Control": "public, max-age=86400"}
-
-        # ① 内存缓存命中
-        cached = self._cover_cache.get(url)
-        if cached is not None:
-            body, ct = cached
-            return web.Response(body=body, content_type=ct, headers=cache_headers)
-
-        # ② 磁盘缓存命中 → 升入内存 → 返回
-        disk_path = self._cover_disk_path(url)
-        if disk_path.exists():
+    async def _fetch_cover(self, url):
+        async with self._slots:
+            path = None
             try:
-                loop = asyncio.get_event_loop()
-                body = await loop.run_in_executor(None, disk_path.read_bytes)
-                ct = "image/png"
-                self._cover_cache.set(url, body, ct)
-                return web.Response(body=body, content_type=ct, headers=cache_headers)
-            except Exception:
+                path = await asyncio.to_thread(self._cover_disk_path, url)
+                if path.is_file() and not path.is_symlink() and path.stat().st_size <= MAX_COVER:
+                    body = await asyncio.to_thread(path.read_bytes)
+                    kind = image_type(body)
+                    if kind:
+                        self._cover_cache.set(url, body, kind)
+                        return body, kind
+            except OSError:
                 pass
-
-        # ③ 回源拉取 → 写内存 + 写磁盘 → 返回
-        try:
             await self._ensure_cover_session()
             async with self._cover_session.get(url) as resp:
-                body = await resp.read()
-                ct = resp.content_type or "image/png"
-                self._cover_cache.set(url, body, ct)
-                # 异步写磁盘，避免阻塞事件循环
+                if resp.status != 200 or (resp.content_length or 0) > MAX_COVER:
+                    return None
+                data = bytearray()
+                async for part in resp.content.iter_chunked(65536):
+                    data.extend(part)
+                    if len(data) > MAX_COVER:
+                        return None
+            body = bytes(data)
+            kind = image_type(body)
+            if not kind:
+                return None
+            self._cover_cache.set(url, body, kind)
+            if path:
                 try:
-                    loop = asyncio.get_event_loop()
-                    disk_path.parent.mkdir(parents=True, exist_ok=True)
-                    await loop.run_in_executor(None, _write_cover_disk, disk_path, body)
-                except Exception:
+                    await asyncio.to_thread(_write_cover_disk, path, body)
+                    self._writes += 1
+                    if self._writes % 32 == 1:
+                        await asyncio.to_thread(trim_covers, path.parent.parent)
+                except OSError:
                     pass
-                return web.Response(body=body, content_type=ct, headers=cache_headers)
-        except Exception as e:
-            _LOGGER.warning("Cover proxy failed for %s: %s", url[:120], e)
-            return web.Response(text=str(e), status=502)
+            return body, kind
+
+    async def _handle_cover_proxy(self, request):
+        url = request.query.get("url", "")
+        if not url.startswith(("https://", "http://")):
+            return web.Response(status=400)
+        result = self._cover_cache.get(url)
+        if result is None:
+            if url not in self._pending:
+                if len(self._pending) >= 96:
+                    return web.Response(status=503)
+                job = asyncio.create_task(self._fetch_cover(url))
+                self._pending[url] = job
+                def done(task):
+                    self._pending.pop(url, None)
+                    if not task.cancelled():
+                        task.exception()
+                job.add_done_callback(done)
+            try:
+                result = await asyncio.shield(self._pending[url])
+            except Exception:
+                result = None
+        if not result:
+            return web.Response(status=502)
+        return web.Response(body=result[0], content_type=result[1],
+                            headers={"Cache-Control":"public, max-age=86400","X-Content-Type-Options":"nosniff"})
 
     # ── 登录检查 ──────────────────────────
 

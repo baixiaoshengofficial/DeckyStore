@@ -24,7 +24,7 @@ def atomic_json(path, data):
 _FIELDS = frozenset("""task_id gids gid game_id game_title file_names file_name file_sizes file_size
 status progress completed total file_path personal_dir platform game_type multi_disc disc_variant_index
 extract_status extract_output rom_path import_status steam_appid steam_exe start_dir launch_options
-compat_tool crt_wrapper cancel_pending verified_files install_root install_size_bytes""".split())
+compat_tool crt_wrapper cancel_pending external_source verified_files install_root install_size_bytes""".split())
 
 
 class TaskJournal:

@@ -1037,6 +1037,7 @@ from classic.bridge import ClassicBridge, with_classic
 from search_library import PageCache, display_size, download_bytes
 from task_journal import TaskJournal, reconcile
 import install_storage
+import source_index
 from weakref import WeakValueDictionary
 from catalog_source import fetch_catalog, read_catalog, RefreshQueue
 
@@ -1048,6 +1049,7 @@ class Plugin:
         self._journal = None
         self._install_jobs = set()
         self._save_lock = asyncio.Lock()
+        self._maintenance_lock = asyncio.Lock()
         self._last_save_event = {}
         self._personal = {}
         self._personal_lock = asyncio.Lock()
@@ -1802,6 +1804,11 @@ class Plugin:
         try:
             if self._engine:
                 await self._engine.start()
+                options = self._load_settings_dict()
+                try:
+                    await self._engine.rpc.configure(options.get("parallel",3),options.get("speed_mib",0))
+                except Exception as exc:
+                    decky.logger.warning("下载调度配置未应用: %s", exc)
                 for task in list(self._downloads.values()):
                     if task.get("recovered"):
                         try:
@@ -1826,6 +1833,8 @@ class Plugin:
         game_title = str(payload.get("game_title", game_title) if isinstance(payload, dict) else str(game_title or ""))
         access_code = str(payload.get("access_code", access_code) if isinstance(payload, dict) else str(access_code or ""))
 
+        if self._maintenance_lock.locked():
+            return _err("维护中，请稍后安装")
         if not share_url or not file_name:
             decky.logger.error("download_start: missing params share_url=%s file_name=%s", share_url, file_name)
             return _err("参数不足")
@@ -2969,6 +2978,7 @@ class Plugin:
                 "game_id": game_id,
                 "title_zh": title_zh,
                 "title_en": title_en,
+                "version": next((row.get("version","") for row in self._catalog_items if str(row.get("game_id"))==game_id),""),
                 "steam_appid": int(appid or 0),
                 "install_dir": str(t.get("extract_output", "")),
                 "size_bytes": int(t.get("file_size", 0) or 0),
@@ -3338,6 +3348,53 @@ class Plugin:
         self._checkpoint()
         return _ok(task)
 
+    async def promote_download(self,payload):
+        task = self._downloads.get(payload.get("task_id"))
+        if not task or not self._engine or not self._engine.ready:
+            return _err("下载服务或任务不可用")
+        try:
+            count = await self._engine.rpc.promote(task.get("gids",[]))
+            return _ok({"count":count}) if count else _err("仅支持置顶等待中的分卷")
+        except Exception:
+            return _err("队列变化，请重试")
+
+    async def renew_download(self, payload):
+        tid = payload.get("task_id")
+        async with self._task_locks.setdefault(str(tid), asyncio.Lock()):
+            task = self._downloads.get(tid)
+            if not task or task.get("status")!="failed" or task.get("cancel_pending"):
+                return _err("当前任务不支持重新下载")
+            if not self._engine or not self._engine.ready:
+                return _err("下载服务尚未启动")
+            gid = task.get("game_id")
+            entry = next((r for r in self._catalog_items if gid and str(r.get("game_id"))==gid),None)
+            if len(task.get("file_names",[]))!=1:
+                return _err("分卷任务请核对已有文件后从原页面重新安装")
+            if not task.get("personal_dir") and (not entry or not entry.get("down_url")
+                    or entry.get("file_name")!=task.get("file_name")
+                    or (len(task.get("file_names",[]))==1 and download_bytes(entry)!=task.get("file_size"))):
+                return _err("目录或版本已变化，请从游戏页重新安装")
+            base=self._get_dl_dir()
+            expected=os.path.join(base,gid) if task.get("personal_dir") else base
+            if os.path.dirname(task.get("file_path","")) != expected:
+                return _err("下载目录已变化，请检查旧任务")
+            try:
+                for old in task.get("gids",[]):
+                    await self._engine.rpc.remove(old)
+                await self._engine.rpc.save_session()
+            except Exception:
+                return _err("未能停止旧任务，请重试")
+            if task.get("personal_dir"):
+                result = await self.install_personal({"game_id":gid,"resume_id":tid})
+            else:
+                result = await self.download_start(dict(game_id=gid,game_title=task.get("game_title",""),
+                    share_url=entry["down_url"],access_code=entry.get("pwd") or "",
+                    file_name=task["file_name"],file_size=task.get("file_size",0)))
+            if result.get("status")=="success":
+                self._downloads.pop(tid,None)
+                self._checkpoint()
+            return result
+
     async def retry_install(self,payload):
         tid = payload.get("task_id")
         task = self._downloads.get(tid)
@@ -3535,20 +3592,27 @@ class Plugin:
 
     async def scan_progress(self, payload):
         provider = payload.get("provider")
-        if provider not in ("百度", "天翼"):
+        if provider not in source_index.SOURCES:
             return _err("未知网盘")
+        if payload.get("clear") and provider in source_index.CLOUD:
+            if provider in self._scans:
+                return _err("请先停止扫描")
+            source_index.index_path(_state_dir(),provider).unlink(missing_ok=True)
+            self._forget_personal(provider)
+            return _ok({"running":False,"message":"已清除本机索引，网盘文件未改动"})
         if payload.get("cancel") and provider in self._scans:
             self._scans[provider].cancel()
         return _ok(dict(self._scan_progress.get(provider, {"running": False})))
 
     async def scan_personal(self, payload):
         provider = payload.get("provider")
-        if provider not in ("百度", "天翼"):
+        if provider not in source_index.SOURCES:
             return _err("未知网盘")
         if provider in self._scans:
             return _err("该网盘正在扫描")
         path = str(payload.get("path") or "/Games").strip() or "/Games"
         progress = dict(running=True, count=0, folders=0, path=path, id=uuid.uuid4().hex)
+        progress["mode"] = payload.get("mode") if provider in source_index.CLOUD else None
         self._scan_progress[provider] = progress
         job = asyncio.create_task(self._run_scan(provider, progress))
         self._scans[provider] = job
@@ -3578,7 +3642,20 @@ class Plugin:
                 self._personal.pop(provider)
                 self._pages.clear()
             previous = self._personal.get(provider, (key, {}))[1]
-            index = await drive.scan(provider, auth, progress["path"], progress)
+            if provider not in source_index.CLOUD:
+                index = await source_index.scan_source(provider, progress["path"], progress)
+            elif progress["mode"] == "restore":
+                index = await asyncio.to_thread(source_index.sync_index, _state_dir(), provider, key, progress["path"])
+            else:
+                if not previous and progress["mode"]=="save":
+                    with contextlib.suppress(ValueError):
+                        previous=await asyncio.to_thread(source_index.sync_index,_state_dir(),provider,key,progress["path"])
+                if previous:
+                    index=await drive.scan(provider,auth,progress["path"],progress,previous)
+                else:
+                    index=await drive.scan(provider,auth,progress["path"],progress)
+                if progress["mode"] == "save":
+                    await asyncio.to_thread(source_index.sync_index, _state_dir(), provider, key, progress["path"], index)
             if self._scans.get(provider) is not asyncio.current_task():
                 return _err("已停止扫描")
             self._personal[provider] = (key, index)
@@ -3587,6 +3664,14 @@ class Plugin:
             removed = len(previous.keys() - index.keys())
             progress.update(count=len(index), added=added, removed=removed, success=True,
                             message=f"{provider}识别到 {len(index)} 款 · 新增 {added} · 移出索引 {removed}")
+            signatures = {(r.get("file_name","").casefold(),r.get("size_bytes")) for r in index.values()}
+            duplicates = len(index)-len(signatures)
+            if progress.get("reused"):
+                progress["message"] += f" · 复用 {progress['reused']} 项"
+            if duplicates:
+                progress["message"] += f" · 同名同大小 {duplicates} 项"
+            if progress["mode"] == "restore":
+                progress["message"] = f"已恢复 {len(index)} 款，重新扫描可检查变化"
             return _ok({"count": len(index), "added": added, "removed": removed})
         except asyncio.CancelledError:
             reason = "已停止扫描"
@@ -3601,16 +3686,25 @@ class Plugin:
 
     async def install_personal(self, payload):
         import personal_library as drive
+        if self._maintenance_lock.locked():
+            return _err("维护中，请稍后安装")
         async with self._personal_lock:
-            for provider, (old_auth, entries) in self._personal.items():
+            for provider, (old_auth, entries) in list(self._personal.items()):
                 item = entries.get(payload.get("game_id"))
                 if not item:
                     continue
                 try:
                     auth = await drive.credentials(self, provider)
+                    if self._personal.get(provider,(None,None))[1] is not entries:
+                        return _err("索引已变化，请刷新")
                     if drive.session_key(auth) != old_auth:
                         self._forget_personal(provider)
                         break
+                    old = self._downloads.get(payload.get("resume_id"))
+                    if old:
+                        if old.get("status")!="failed" or old.get("game_id")!=item["game_id"] or old.get("file_size")!=item["size_bytes"]:
+                            return _err("文件或任务已变化，请重新扫描")
+                        return _ok(await drive.install(self, item, auth, old))
                     return _ok(await drive.install(self, item, auth))
                 except ValueError as exc:
                     return _err(str(exc))
@@ -3703,10 +3797,44 @@ class Plugin:
         if result.get("status") != "success":
             return _err(result.get("message", ""))
         from library_index import merged_games
-        games = await asyncio.to_thread(merged_games, result["data"]["games"])
+        from game_maintenance import managed,newer
+        native=result["data"]["games"]
+        catalog={str(row.get("game_id")):row.get("version") for row in self._catalog_items}
+        for game in native:
+            game["managed"]=managed(game) if game.get("game_id") else False
+            candidate=catalog.get(game.get("game_id"))
+            if newer(game.get("version"),candidate):
+                game["available_version"]=candidate
+        games = await asyncio.to_thread(merged_games, native)
         return _ok({"games": games})
 
+    async def game_tools(self,payload):
+        from installed_games import find_by_game_id
+        from game_maintenance import perform
+        from save_safety import history,restore_history
+        gid=payload.get("game_id")
+        action=payload.get("action")
+        if not find_by_game_id(gid):
+            return _err("未找到主库游戏")
+        if action=="history":
+            return _ok({"history":await asyncio.to_thread(history,_state_dir(),gid)})
+        if self._maintenance_lock.locked() or self._save_lock.locked():
+            return _err("已有维护或同步任务")
+        if any(t.get("import_status")!="complete" and t.get("status")!="failed" for t in self._downloads.values()):
+            return _err("请先完成下载与导入")
+        async with self._maintenance_lock, self._save_lock:
+            try:
+                if action=="restore":
+                    count=await restore_history(_state_dir(),gid,payload.get("snapshot",""))
+                    return _ok({"message":f"已恢复 {count} 个文件"})
+                message=await asyncio.to_thread(perform,gid,action,payload.get("folder",""),_state_dir(),self._install_base())
+                return _ok({"message":message})
+            except Exception as exc:
+                return _err(str(exc))
+
     async def uninstall_game(self, payload=None, game_id: str = ""):
+        if self._maintenance_lock.locked():
+            return _err("维护中，请稍后再试")
         from installed_games import handle_uninstall_game
         if isinstance(payload, dict):
             game_id = str(payload.get("game_id", game_id) or "")
@@ -4318,6 +4446,12 @@ class Plugin:
                 current.update(payload)
             if kwargs:
                 current.update(kwargs)
+            schedule = isinstance(payload,dict) and ("speed_mib" in payload or "parallel" in payload)
+            if schedule:
+                parallel, speed = int(current.get("parallel",3)), int(current.get("speed_mib",0))
+                if not 1<=parallel<=6 or not 0<=speed<=1024:
+                    return _err("无效的下载参数")
+                current.update(parallel=parallel,speed_mib=speed)
             # 确保设置的目录存在
             for key in ("download_path", "install_path"):
                 val = current.get(key, "")
@@ -4333,7 +4467,15 @@ class Plugin:
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 _write_json_cache(path, current)
 
-            await loop.run_in_executor(None, _write_settings)
+            rpc=self._engine.rpc if schedule and self._engine and self._engine.ready else None
+            if rpc:
+                await rpc.configure(parallel,speed)
+            try:
+                await loop.run_in_executor(None, _write_settings)
+            except Exception:
+                if rpc:
+                    await rpc.configure((saved or {}).get("parallel",3),(saved or {}).get("speed_mib",0))
+                raise
             decky.logger.info("set_settings: saved %s (lsfg_enabled=%s)", os.path.basename(path), current.get("lsfg_enabled"))
             # CRT 运行时 flag 同步（wrapper 每秒轮询此文件，开关即时生效）
             try:
@@ -4351,7 +4493,7 @@ class Plugin:
         try:
             fp = str(file_path.get("file_path","") if isinstance(file_path,dict) else file_path or "").strip()
             from install_pipeline import needs_extraction
-            if not any(t.get("file_path") == fp and t.get("import_status") == "complete"
+            if not any(not t.get("external_source") and t.get("file_path") == fp and t.get("import_status") == "complete"
                        and t.get("rom_path") != fp and needs_extraction(os.path.basename(fp), t.get("platform",""))
                        for t in self._downloads.values()):
                 return _err("仅允许清理已安装任务的压缩包")
@@ -4423,6 +4565,7 @@ class Plugin:
             try: os.makedirs(d, exist_ok=True)
             except Exception: pass
         return {
+            "parallel":3, "speed_mib":0,
             "download_path": dl,
             "install_path": inst,
             "auto_delete_after_install": False,

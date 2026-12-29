@@ -1027,7 +1027,7 @@ class CloudSyncEngine:
             url = await self._tianyi_get_download_url(cred, fid, game_dir_id)
             await _download_file(url,path)
 
-        downloaded_bytes = await restore_files(operations,fetch,_md5_file,_state_dir())
+        downloaded_bytes = await restore_files(operations,fetch,_md5_file,_state_dir(),game_id)
         downloaded = len(operations)
         index.update(game_id,{rel:_md5_of(value) for rel,value in cloud_manifest.items()
                               if rel not in local_newer})

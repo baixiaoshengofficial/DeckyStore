@@ -4,7 +4,8 @@
 
 import { Focusable, showModal, ConfirmModal } from "@decky/ui";
 import { useState, useRef, useEffect } from "react";
-import type { DownloadTask } from "../api";
+import {toaster} from "@decky/api";
+import {promoteDownload,renewDownload,type DownloadTask} from "../api";
 import { getDownloadPoller } from "../downloadPoller";
 import { removeDownload, upsertDownload } from "../downloadStore";
 
@@ -118,7 +119,8 @@ function DownloadCard({ task }: { task: DownloadTask }) {
   const isFailed = task.status === "failed" || task.extract_status === "failed" || task.import_status === "failed";
   const isDone = isImportDone || (!task.game_id && task.status === "complete" && !isFailed);
   const isRunning = task.status === "downloading" && !isFailed;
-  const retry = task.extract_status==="failed" ? "重新解压" : task.import_status==="failed" ? "重新导入" : "";
+  const renew=task.status==="failed"&&!task.cancel_pending&&task.file_names?.length===1;
+  const retry = renew?"刷新链接重试":task.extract_status==="failed" ? "重新解压" : task.import_status==="failed" ? "重新导入" : "";
 
   const pct = Math.min(100, Math.max(0,
     isExtracting ? (task.extract_progress || 0) : (task.progress || 0)
@@ -134,8 +136,16 @@ function DownloadCard({ task }: { task: DownloadTask }) {
     const poller = getDownloadPoller();
     if (isFailed) {
       if (retry) {
-        const dialog=showModal(<ConfirmModal strTitle={retry} strDescription={"请先核对 Steam 库及安装目录，避免重复导入。将使用已下载的文件。"}
-          strOKButtonText={retry} strCancelButtonText="返回" onOK={()=>{dialog.Close();void poller.retry(task.task_id);}}
+        const dialog=showModal(<ConfirmModal strTitle={retry} strDescription={renew?"重新获取下载地址，尽可能续传原文件。个人盘需先载入对应索引。":"请先核对 Steam 库及安装目录，避免重复导入。将使用已下载的文件。"}
+          strOKButtonText={retry} strCancelButtonText="返回" onOK={async()=>{
+            dialog.Close();
+            if(!renew){void poller.retry(task.task_id);return;}
+            try{
+              const r=await renewDownload({task_id:task.task_id});
+              if(r.status!=="success"||!r.data)throw Error(r.message||"无法续传");
+              removeDownload(task.task_id);upsertDownload(r.data);poller.addTask(r.data.task_id);
+            }catch(e:any){toaster.toast({title:"重试失败",body:e.message});}
+          }}
           onCancel={()=>dialog.Close()}/>);
       }
     } else if (isPaused) {
@@ -181,6 +191,13 @@ function DownloadCard({ task }: { task: DownloadTask }) {
       onClick={aLabel ? handleA : undefined}
       onOKButton={aLabel ? handleA : undefined}
       onOKActionDescription={aLabel || undefined}
+      onOptionsButton={isRunning?async()=>{
+        try {
+          const r=await promoteDownload({task_id:task.task_id});
+          toaster.toast({title:"下载队列",body:r.data?.count?"已置顶等待中的分卷":r.message||"未调整"});
+        }catch{toaster.toast({title:"下载队列",body:"调整失败"});}
+      }:undefined}
+      onOptionsActionDescription={isRunning?"排到队首":undefined}
       onSecondaryButton={xLabel ? handleX : undefined}
       onSecondaryActionDescription={xLabel || undefined}
     >

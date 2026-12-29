@@ -4,12 +4,12 @@ import { installFromCloud } from "../classic";
    Flutter StoreGameGroup.selectableVariants 移植
    ═══════════════════════════════════════════ */
 
-import { SteamSpinner, DialogButton, DialogButtonPrimary, Focusable, DropdownItem, Menu, MenuItem, showContextMenu } from "@decky/ui";
+import { ConfirmModal, showModal, SteamSpinner, DialogButton, DialogButtonPrimary, Focusable, DropdownItem, Menu, MenuItem, showContextMenu } from "@decky/ui";
 import { getLibraryFocusClassName } from "./GameCard";
 import { toaster } from "@decky/api";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import type { CatalogItem, DownloadTask, PlayLaterItem } from "../api";
-import { downloadStart, downloadPoll, downloadCancel, playLaterList, playLaterAdd, playLaterRemove } from "../api";
+import { diagnostics, downloadStart, downloadPoll, downloadCancel, playLaterList, playLaterAdd, playLaterRemove } from "../api";
 
 // ── selectableVariants 辅助函数 ──────────────────
 
@@ -175,7 +175,18 @@ export function InstallOverlay({ game, sourceRect, onClose, onStartDownload }: I
   const version = activeGame.version || "";
   const validity = activeGame.validity || "";
   const size = activeGame.size_text || "-";
-  const installSize = activeGame.install_size_text || activeGame.size_text || "-";
+  const installSize = activeGame.install_size_text || (activeGame.install_size_bytes ? formatBytes(activeGame.install_size_bytes) : "尚未标注");
+  const [disk,setDisk]=useState("");
+  useEffect(()=>{
+    let live=true;
+    void diagnostics().then(r=>{
+      if(!live||!r.data)return;
+      const d=r.data;
+      if(d.install?.error||d.download?.error) setDisk("目录不可用，请检查诊断页");
+      else setDisk(formatBytes(d.free)+" 可用");
+    }).catch(()=>{});
+    return ()=>{live=false;};
+  },[]);
 
   // ── 稍后再玩：按分享链接匹配收藏状态 ──
   const activeShareUrl = useMemo(
@@ -201,6 +212,7 @@ export function InstallOverlay({ game, sourceRect, onClose, onStartDownload }: I
     { label: "云盘", value: server },
     { label: "平台", value: platform.toUpperCase() },
   ];
+  if (game.genre) tags.push({label:"类型",value:game.genre});
   if (validity) tags.push({ label: "可玩性", value: validity });
   if (version) tags.push({ label: "版本", value: version });
 
@@ -353,14 +365,14 @@ export function InstallOverlay({ game, sourceRect, onClose, onStartDownload }: I
   const onInstallNav = useCallback((e: CustomEvent) => {
     const btn = Number(e?.detail?.button ?? -1);
     // UP → DropdownItem (如果有版本选择)
-    if (btn === 1 && selectableVariants.length > 1) { dropdownRef.current?.focus(); e.preventDefault?.(); return; }
+    if (btn === 9 && selectableVariants.length > 1) { dropdownRef.current?.focus(); e.preventDefault?.(); return; }
     // RIGHT → cancel
     if (btn === 12) { cancelBtnRef.current?.focus(); e.preventDefault?.(); }
   }, [selectableVariants.length]);
   const onCancelNav = useCallback((e: CustomEvent) => {
     const btn = Number(e?.detail?.button ?? -1);
     // UP → DropdownItem (如果有版本选择)
-    if (btn === 1 && selectableVariants.length > 1) { dropdownRef.current?.focus(); e.preventDefault?.(); return; }
+    if (btn === 9 && selectableVariants.length > 1) { dropdownRef.current?.focus(); e.preventDefault?.(); return; }
     // LEFT → install
     if (btn === 11) { installBtnRef.current?.focus(); e.preventDefault?.(); }
     // RIGHT → more
@@ -374,18 +386,19 @@ export function InstallOverlay({ game, sourceRect, onClose, onStartDownload }: I
           <MenuItem onClick={handleTogglePlayLater} disabled={savingPlayLater}>
             {savingPlayLater ? "处理中…" : playLaterItemId ? "取消稍后再玩" : "加入稍后再玩"}
           </MenuItem>
-          <MenuItem disabled>
-            报告可玩性
-          </MenuItem>
-          <MenuItem disabled>
-            查看详情
-          </MenuItem>
+          <MenuItem onClick={()=>{
+            const info=[game.origin||"官方",platform.toUpperCase(),game.genre,version].filter(Boolean).join(" · ");
+            const files=installVariantsForSelection(selectedVariant).map(v=>v.file_name||v.title).join(" / ");
+            const modal=showModal(<ConfirmModal strTitle={title} strDescription={
+              [info,files,"下载 "+size+" · 安装 "+installSize,disk].filter(Boolean).join("\n")}
+              strOKButtonText="返回" bHideCloseIcon={false} onOK={()=>modal.Close()} onCancel={()=>modal.Close()}/>);
+          }}>查看详情与文件</MenuItem>
         </Menu>
       </>,
       moreBtnRef.current,
       { bPreferPopTop: true },
     );
-  }, [handleTogglePlayLater, savingPlayLater, playLaterItemId]);
+  }, [handleTogglePlayLater, savingPlayLater, playLaterItemId, selectedVariant, disk, game, size, installSize, title, version, platform]);
 
   const isActive = phase === "active";
 
@@ -427,6 +440,7 @@ export function InstallOverlay({ game, sourceRect, onClose, onStartDownload }: I
         transform: isActive ? "translateX(0)" : "translateX(24px)",
         transition: "opacity 320ms ease 180ms, transform 380ms ease 120ms",
       }}>
+        <div style={{fontSize:14,color:"#87dafa",marginBottom:8}}>{game.origin||"官方"} · {installDiscCount>1?installDiscCount+" 盘合集":"游戏详情"}</div>
         <h2 className="nf-install-title">{title}</h2>
         {titleEn && <div className="nf-install-title-en">{titleEn}</div>}
 
@@ -447,7 +461,7 @@ export function InstallOverlay({ game, sourceRect, onClose, onStartDownload }: I
               onGamepadDirection={(e: CustomEvent) => {
                 const btn = Number(e?.detail?.button ?? -1);
                 // DOWN → install button
-                if (btn === 2) { installBtnRef.current?.focus(); e.preventDefault?.(); }
+                if (btn === 10) { installBtnRef.current?.focus(); e.preventDefault?.(); }
               }}
               style={{ display: "block" }}
             >
@@ -477,7 +491,7 @@ export function InstallOverlay({ game, sourceRect, onClose, onStartDownload }: I
             <span className="nf-install-size-value">{size}</span>
           </div>
           <div className="nf-install-size-row">
-            <span className="nf-install-size-label">安装空间</span>
+            <span className="nf-install-size-label">安装空间 {disk&&" · "+disk}</span>
             <span className="nf-install-size-value">{installSize}</span>
           </div>
         </div>
@@ -584,14 +598,14 @@ const OVERLAY_CSS = `
 .nf-install-cover-fb{width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:48px;color:rgba(255,255,255,0.1);background:rgba(255,255,255,0.03)}
 .nf-install-backdrop{position:absolute;inset:-14px;background-position:center;background-repeat:no-repeat;background-size:cover;filter:blur(64px) saturate(1.5) brightness(1.2);opacity:0.65;z-index:0;border-radius:0}
 .nf-install-title{font-size:24px;font-weight:700;color:#f4f8fc;margin:0 0 2px;letter-spacing:0.01em;line-height:1.25;max-height:60px;overflow:hidden}
-.nf-install-title-en{font-size:13px;color:#8b929a;margin-bottom:12px;line-height:1.3}
+.nf-install-title-en{font-size:13px;color:#b6cbda;margin-bottom:12px;line-height:1.3}
 .nf-install-tags{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:14px}
 .nf-install-tag{display:flex;flex-direction:column;gap:1px;padding:5px 10px;background:rgba(255,255,255,0.04);border-radius:0;border:1px solid rgba(255,255,255,0.06);min-width:0}
-.nf-install-tag-label{font-size:9px;color:#6b727a;text-transform:uppercase;letter-spacing:0.06em;line-height:1}
-.nf-install-tag-value{font-size:12px;font-weight:600;color:#cac4d0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nf-install-tag-label{font-size:12px;color:#9ebacf;text-transform:uppercase;letter-spacing:0.06em;line-height:1}
+.nf-install-tag-value{font-size:14px;font-weight:600;color:#edf6ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .nf-install-size-block{padding:10px 14px;background:rgba(255,255,255,0.03);border-radius:0;border:1px solid rgba(255,255,255,0.05);margin-bottom:6px}
 .nf-install-size-row{display:flex;align-items:center;justify-content:space-between;padding:3px 0}
 .nf-install-size-row+.nf-install-size-row{border-top:1px solid rgba(255,255,255,0.04)}
-.nf-install-size-label{font-size:12px;color:#8b929a}
+.nf-install-size-label{font-size:12px;color:#b6cbda}
 .nf-install-size-value{font-size:13px;font-weight:600;color:#cac4d0}
 `;

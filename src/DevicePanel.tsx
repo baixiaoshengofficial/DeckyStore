@@ -1,7 +1,7 @@
 import {ButtonItem,ConfirmModal,showModal} from "@decky/ui";
 import {toaster} from "@decky/api";
 import {useEffect,useState} from "react";
-import {cloudSaveResolveConflict,diagnostics,pendingSaves,type Diagnostics,type StorageInfo,type SaveConflict} from "./api";
+import {rollbackPlugin,cloudSaveResolveConflict,diagnostics,pendingSaves,type Diagnostics,type StorageInfo,type SaveConflict} from "./api";
 
 export function SaveConflicts(){
   const [records,setRecords]=useState<Record<string,SaveConflict>>({});
@@ -93,5 +93,13 @@ export function DevicePanel(){
     </>}
     <div role="status">{message}</div>
     <ButtonItem layout="below" disabled={busy} onClick={()=>void refresh()}>重新检查</ButtonItem>
+    <ButtonItem layout="below" disabled={busy} onClick={()=>{
+      const dialog=showModal(<ConfirmModal strTitle="回退插件" strDescription="仅支持通过插件内更新保留的副本。请先完成所有任务，再切换版本并重载 Decky。"
+        strOKButtonText="回退" strCancelButtonText="取消" onCancel={()=>dialog.Close()}
+        onOK={async()=>{dialog.Close();setBusy(true);
+          try{const r=await rollbackPlugin();report(r.data?.message||r.message||"没有可用副本");}
+          catch{report("回退失败，请检查插件目录");}finally{setBusy(false);}
+        }}/>);
+    }}>回退到上次在线更新前</ButtonItem>
   </div>;
 }

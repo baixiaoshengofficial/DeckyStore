@@ -98,6 +98,11 @@ async def run():
         await plugin._main()
         await plugin._engine_job
         assert plugin._ok and plugin._http_ok and plugin._engine.ready
+        await plugin._engine.rpc.configure(2,5)
+        options = await plugin._engine.rpc.call("aria2.getGlobalOption")
+        assert int(options["max-concurrent-downloads"])==2 and int(options["max-overall-download-limit"])==5*1024**2
+        await plugin._engine.rpc.configure(3,0)
+        print("Live aria2 scheduling passed")
         for name, args in [
             ("get_shelf_games", [{}]), ("get_platform_games", [{"platform":"pc"}]),
             ("classic_list_tianyi_catalog", [{"page_size":12}]),
@@ -136,7 +141,7 @@ if __name__ == "__main__":
     home = Path.home()
     if os.getuid() == 0 or not home.is_dir() or any(home.iterdir()):
         raise SystemExit("Use a non-root account and an empty disposable HOME")
-    os.environ.update(DECKY_USER_HOME=str(home), DECKYSTORE_CATALOG_URL="")
+    os.environ.update(DECKY_USER_HOME=str(home), DECKYSTORE_CATALOG_URL="", DECKYSTORE_UPDATE_URL="")
     root = Path.cwd()
     sys.path[:0] = [str(root), str(root / "py_modules")]
     sys.modules["decky"] = types.SimpleNamespace(

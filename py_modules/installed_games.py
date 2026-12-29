@@ -419,7 +419,20 @@ async def handle_uninstall_game(
         return {"status": "error", "message": "未找到该游戏记录"}
 
     install_dir = str(target.get("install_dir", ""))
-    if install_dir and os.path.isdir(install_dir):
+    if target.get("moved_to"):
+        from game_maintenance import managed
+        link=Path(install_dir)
+        moved=Path(target["moved_to"])
+        if (target.get("previous_dir") or not managed(target) or not link.is_symlink()
+                or not moved.is_dir() or moved.resolve()!=moved or moved.is_mount()
+                or link.resolve()!=moved or moved.name!=link.name
+                or any(Path(g["install_dir"]).resolve().is_relative_to(moved)
+                       for g in games if g is not target and g.get("install_dir"))):
+            return {"status":"error","message":"请先核对迁移副本、挂载状态和快捷路径"}
+        import asyncio,shutil
+        await asyncio.to_thread(shutil.rmtree,moved)
+        link.unlink()
+    elif install_dir and os.path.isdir(install_dir):
         import asyncio
         import shutil
         path = Path(install_dir)

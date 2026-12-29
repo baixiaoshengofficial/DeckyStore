@@ -1,3 +1,4 @@
+import {DropdownItem} from "@decky/ui";
 /* ═══════════════════════════════════════════
    NewFreedeck — 设置页（SDH-GameSync 风格 SidebarNavigation）
    ═══════════════════════════════════════════ */
@@ -34,7 +35,7 @@ import { readLog } from "./api";
 
 /* ── 工具函数 ────────────────────────── */
 
-async function pickFolder(startPath: string): Promise<string> {
+export async function pickFolder(startPath: string): Promise<string> {
   const base = String(startPath || "/home/deck").trim() || "/home/deck";
   const result = await openFilePicker(FileSelectionType.FOLDER, base, false, true);
   return String(result?.realpath || result?.path || "").trim();
@@ -159,6 +160,18 @@ function BasicSettings({ settings, saving, mounts, checkingMediaMounts,
 }) {
   return (
     <PageView title="基础" fullPage={false}>
+      <PanelSection title="主库下载调度">
+        <PanelSectionRow>
+          <DropdownItem label="同时下载的文件数" selectedOption={settings.parallel??3}
+            rgOptions={[1,2,3,4,5,6].map(data=>({data,label:String(data)}))}
+            onChange={o=>{if(!saving)void savePatch({parallel:Number(o.data)});}}/>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <DropdownItem label="总限速" selectedOption={settings.speed_mib??0}
+            rgOptions={[0,1,2,5,10,20,50,100].map(data=>({data,label:data?data+" MiB/s":"不限"}))}
+            onChange={o=>{if(!saving)void savePatch({speed_mib:Number(o.data)});}}/>
+        </PanelSectionRow>
+      </PanelSection>
       <PanelSection title="下载目录">
         <PanelSectionRow>
           <div style={{ fontSize: 12, lineHeight: 1.5 }}>{settings.download_path || "未设置"}</div>

@@ -50,7 +50,7 @@ def test_search_punctuation_category_boundaries_and_private_cache():
 async def test_background_scans_are_independent(monkeypatch):
     plugin=main.Plugin()
     gate=asyncio.Event()
-    async def scan(provider,auth,path,progress):
+    async def scan(provider,auth,path,progress,previous=None):
         await gate.wait()
         return {provider:dict(title=provider,game_id=provider,server=provider)}
     monkeypatch.setattr(drive,"credentials",AsyncMock(return_value="auth"))
