@@ -1,11 +1,11 @@
 {
-  "name": "DeckyStore",
+  "name": "DeckyStore Rust",
   "author": "DeckyStore contributors",
   "flags": [],
   "api_version": 1,
   "publish": {
     "tags": ["utility", "game-library"],
-    "description": "管理游戏库、下载、模拟器与云存档",
+    "description": "Rust 游戏库、个人盘与 Steam 快捷方式",
     "image": ""
   }
 }

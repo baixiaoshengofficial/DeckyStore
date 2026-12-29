@@ -1,0 +1,11 @@
+[package]
+name="host"
+version.workspace=true
+edition.workspace=true
+[dependencies]
+serde_json.workspace=true
+library.workspace=true
+zip.workspace=true
+sha2.workspace=true
+tiny_http="0.12"
+tempfile="3"

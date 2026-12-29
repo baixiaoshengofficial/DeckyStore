@@ -1,0 +1,9 @@
+[package]
+name="library"
+version.workspace=true
+edition.workspace=true
+[dependencies]
+serde.workspace=true
+unicode-normalization="0.1"
+unicode-casefold="0.2"
+regex="1"
