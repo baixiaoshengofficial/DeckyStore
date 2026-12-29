@@ -307,7 +307,7 @@ function PreviewTab() {
 
 function AboutTab() {
   return (
-    <PanelSection title="DeckyStore 0.4.1 · 真机测试">
+    <PanelSection title="DeckyStore 0.5.0 · 真机测试">
       <DevicePanel/>
       <PanelSectionRow>
         <div style={{fontSize:14, color:"#cbd9e5", lineHeight:1.55}}>

@@ -94,6 +94,8 @@ async def transfer(plugin, home):
 async def run():
     from main import Plugin
     plugin = Plugin()
+    from deckystore_native import Library
+    assert isinstance(plugin._library, Library)
     try:
         await plugin._main()
         await plugin._engine_job

@@ -55,7 +55,7 @@ try:
 except Exception as e:
     decky.logger.warning("Rust core not loaded: %s", e)
 
-# 下载引擎（Rust 优先，Python 回退）
+# 下载引擎（aria2 任务调度）
 from download_engine import DownloadEngine
 
 # Python owns the aria2 session, including pause/resume and task restore.
@@ -228,117 +228,6 @@ def _split_archive_base(filename: str) -> str:
 def _try_int(val, default=0):
     try: return int(val)
     except (TypeError, ValueError): return default
-
-
-# ── 游戏分组合并 ────────────────────────
-
-def _normalize_title_key(raw: str) -> str:
-    """构造稳定分组键。去掉版本后缀，提取核心英文名或中文标题。"""
-    raw = re.sub(r'\s+', ' ', str(raw or '')).strip()
-    if not raw:
-        return ''
-    parts = [p.strip() for p in re.split(r'[/|｜]', raw) if p.strip()]
-    eng_parts = [p for p in parts if re.search(r'[A-Za-z]', p)]
-    eng = eng_parts[-1] if eng_parts else ''
-    if eng and len(eng) > 6:
-        key = re.sub(r'[\u2010-\u2015]', '-', eng)
-        key = re.sub(r'[^A-Za-z0-9]+', ' ', key).strip().lower()
-        key = re.sub(r'\b(digital\s+deluxe|deluxe|gold|ultimate|complete|definitive|collector|premium)\s+edition\b', '', key)
-        key = re.sub(r'\s+edition\b', '', key)
-        return re.sub(r'\s+', ' ', key).strip()
-    cn = parts[0] if parts else raw
-    key = re.sub(r'\s+', ' ', cn)
-    key = re.sub(r'(?:\s*[（(【\[].*?[）)】\]])+$', '', key).strip()
-    key = re.sub(r'(数字豪华版|豪华版|黄金版|终极版|完整版|完全版|决定版|年度版|传奇版|典藏版|加强版)\s*$', '', key).strip()
-    return key.lower() if key else ''
-
-
-def _has_disc_marker(text: str) -> bool:
-    """检测文本中是否含有多光盘标记。"""
-    return bool(re.search(
-        r'(disc|disk|cd|dvd|umd|[ABCD一二三四]盘)',
-        str(text or ''),
-        re.IGNORECASE
-    ))
-
-
-def _extract_disc_order(text: str) -> int:
-    """从文本中提取光盘序号（用于多盘排序）。"""
-    t = str(text or '').strip()
-    # Disc 1 / Disk 2 / CD 3 / DVD 4 / UMD 5
-    m = re.search(r'(?:disc|disk|cd|dvd|umd)[\s._-]*(\d+)', t, re.IGNORECASE)
-    if m:
-        return int(m.group(1))
-    # A盘 / B盘 / C盘 / D盘
-    m = re.search(r'([ABCDabcd])盘', t)
-    if m:
-        return ord(m.group(1).upper()) - 64
-    # 一盘 / 二盘 / 三盘 / 四盘
-    cn_map = {'一': 1, '二': 2, '三': 3, '四': 4}
-    m = re.search(r'([一二三四])盘', t)
-    if m:
-        return cn_map.get(m.group(1), 999)
-    return 999
-
-
-def _group_catalog_items(items: list[dict]) -> list[dict]:
-    """将同一游戏的不同版本合并为一条记录（variants 数组）。"""
-    groups: dict[str, list[dict]] = {}
-    for g in items:
-        plat = str(g.get('platform', '') or '').strip().lower() or 'unknown'
-        title_key = str(g.get('title_zh', '') or g.get('title_en', '') or g.get('title', '')).strip()
-        key = f'{plat}:{_normalize_title_key(title_key)}'
-        if not title_key:
-            key = f'{plat}:misc:{g.get("game_id") or g.get("file_name") or len(groups)}'
-        groups.setdefault(key, []).append(g)
-
-    result: list[dict] = []
-    for _key, variants in groups.items():
-        if len(variants) == 1:
-            result.append(variants[0])
-            continue
-
-        # 排序：多光盘优先、高级版沉底、大体积优先
-        def _sort_key(g):
-            title = str(g.get('title', ''))
-            version = str(g.get('version', ''))
-            ver_match = re.search(r'v?(\d+(?:[._-]\d+)*)', version or title)
-            ver_parts = tuple(
-                -int(p) for p in
-                (ver_match.group(1).replace('.', ' ').replace('_', ' ').replace('-', ' ').split())
-                if p.isdigit()
-            ) if ver_match else ()
-            tlower = title.lower()
-            is_premium = 1 if re.search(
-                r'(豪华|deluxe|gold|ultimate|complete|collector|premium|definitive|传奇|典藏|年度|加强)',
-                tlower
-            ) else 0
-            disc_order = _extract_disc_order(title)
-            disc_order = disc_order if disc_order != 999 else _extract_disc_order(str(g.get('version', '')))
-            return (
-                0 if disc_order != 999 else 1,  # 有光盘号优先
-                disc_order,
-                0 if ver_parts else 1,
-                ver_parts,
-                is_premium,
-                len(title),
-                -_try_int(g.get('size_bytes')),
-            )
-        variants.sort(key=_sort_key)
-
-        primary = variants[0].copy()
-        primary['grouped'] = True
-        primary['variant_count'] = len(variants)
-        primary['variants'] = variants
-        # 多光盘检测
-        disc_count = sum(1 for v in variants if _has_disc_marker(
-            str(v.get('title', '')) + str(v.get('version', ''))
-        ))
-        primary['multi_disc'] = disc_count > 1
-        primary['disc_count'] = disc_count if disc_count > 1 else 1
-        result.append(primary)
-
-    return result
 
 
 # steamID64 → steamID3 (AccountID) 之差
@@ -1034,7 +923,7 @@ def _get_compatdata_save_path(appid: int) -> str:
 
 
 from classic.bridge import ClassicBridge, with_classic
-from search_library import PageCache, display_size, download_bytes
+from deckystore_native import Library, PageCache, display_size, download_bytes
 from task_journal import TaskJournal, reconcile
 import install_storage
 import source_index
@@ -1061,6 +950,7 @@ class Plugin:
         self._scans = {}
         self._scan_progress = {}
         self._pages = PageCache()
+        self._library = Library()
         self._pool_job = None
         self._refresh_queue = RefreshQueue()
         self._catalog_job = None
@@ -1708,36 +1598,26 @@ class Plugin:
             return _err("无效平台")
         if self._catalog_job and not self._catalog_loaded:
             await asyncio.shield(self._catalog_job)
-        key = ("platform",platform,page_size)
-        cached = self._pages.get(key,page)
-        if cached:
-            grouped,_ = cached
-        else:
-            items = self._platform_cache.get(platform) or [
-                it for it in self._catalog_items if (it.get("platform") or "").lower() in (platform, "ns" if platform == "switch" else platform)
-            ]
-            job = self._refresh_queue.request(platform, self._fetch_platform_remote)
-            if not items and job:
-                items = await asyncio.shield(job)
-    
-            # 合并同款不同版本（线程池，避免 regex 阻塞事件循环）
-            try:
-                loop = asyncio.get_event_loop()
-                grouped = await loop.run_in_executor(None, _group_catalog_items, items)
-            except Exception as e:
-                decky.logger.error("get_platform_games: grouping failed for %s: %s", platform, e)
-                grouped = items  # 回退：不分组直接返回
-            self._pages.put(key,grouped)
-        total = len(grouped)
-
         page = max(1, page)
         page_size = min(200, max(1, page_size))
-        start = (page - 1) * page_size
-        end = start + page_size
-        result = self._enrich_cover(grouped[start:end])
+        key = ("platform", platform, page_size)
+        cached = self._pages.get(key, page)
+        if cached:
+            grouped, _ = cached
+        else:
+            items = self._platform_cache.get(platform)
+            job = self._refresh_queue.request(platform, self._fetch_platform_remote)
+            grouped = await asyncio.to_thread(
+                self._library.search, [("官方", items or self._catalog_items)],
+                platform="all" if items else platform, group_only=True)
+            if not grouped and job:
+                fetched = await asyncio.shield(job)
+                grouped = await asyncio.to_thread(self._library.search, [("官方", fetched or [])], group_only=True)
+            self._pages.put(key, grouped)
+        rows, total, more = grouped.page(page, page_size)
         return _ok({
-            "games": result, "total": total,
-            "page": page, "page_size": page_size, "has_more": end < total,
+            "games": self._enrich_cover(rows), "total": total,
+            "page": page, "page_size": page_size, "has_more": more,
         })
 
     async def _fetch_platform_remote(self, platform: str) -> list[dict]:
@@ -1778,25 +1658,16 @@ class Plugin:
 
         if self._catalog_job and not self._catalog_loaded:
             await asyncio.shield(self._catalog_job)
-        items = self._platform_cache.get(key) or self._platform_cache.get(platform) or [
-            it for it in self._catalog_items if (it.get("platform") or "").lower() in (platform, "ns" if platform == "switch" else platform)
-        ]
+        items = self._platform_cache.get(key) or self._platform_cache.get(platform)
         job = self._refresh_queue.request(key, refresh)
-        if not items and job:
-            items = await asyncio.shield(job)
-
-        # 合并同款不同版本（线程池，避免 regex 阻塞事件循环）
-        try:
-            loop = asyncio.get_event_loop()
-            grouped = await loop.run_in_executor(None, _group_catalog_items, items)
-        except Exception as e:
-            decky.logger.error("get_curated_shelf: grouping failed for %s: %s", platform, e)
-            grouped = items
-        if limit < len(grouped):
-            grouped = grouped[:limit]
-        decky.logger.info("get_curated_shelf: %s raw=%d grouped=%d", platform, len(items), len(grouped))
-
-        result = self._enrich_cover(grouped[:limit])
+        grouped = await asyncio.to_thread(
+            self._library.search, [("官方", items or self._catalog_items)],
+            platform="all" if items else platform, group_only=True)
+        if not grouped and job:
+            fetched = await asyncio.shield(job)
+            grouped = await asyncio.to_thread(self._library.search, [("官方", fetched or [])], group_only=True)
+        rows, _, _ = grouped.page(1, limit)
+        result = self._enrich_cover(rows)
         return _ok({"games": result, "total": len(result), "platform": platform})
 
     async def _init_downloads(self):
@@ -1865,25 +1736,9 @@ class Plugin:
                 return _err("游戏已有任务，请在首页查看或重试")
 
         # ── 多盘游戏检测：找到所有兄弟盘，一次性下载全部 ──
-        # catalog_items 是扁平列表，先分组才能找到多盘条目
-        grouped_catalog = await asyncio.to_thread(_group_catalog_items, self._catalog_items)
-        disc_variants: list[dict] = []
-        is_multi_disc = False
-        for item in grouped_catalog:
-            if item.get("multi_disc") and len(item.get("variants", [])) >= 2:
-                for v in item.get("variants", []):
-                    if str(v.get("game_id", "")) == game_id:
-                        is_multi_disc = True
-                        disc_variants = [disc for disc in item["variants"]
-                                         if disc.get("down_url") == share_url and
-                                         _has_disc_marker(str(disc.get("title", "")) + str(disc.get("version", "")))]
-                        is_multi_disc = len(disc_variants) > 1 and v in disc_variants
-                        decky.logger.info("download_start: multi-disc game detected, %d discs", len(disc_variants))
-                        break
-            if is_multi_disc:
-                break
-
-        if is_multi_disc and disc_variants:
+        disc_variants = await asyncio.to_thread(self._library.discs, self._catalog_items, game_id, share_url)
+        is_multi_disc = bool(disc_variants)
+        if is_multi_disc:
             # 所有盘共享同一个分享链接 → 解析一次，下载全部匹配文件
 
             # 收集所有盘的文件名和密码
@@ -3726,7 +3581,6 @@ class Plugin:
             return _err("网盘登录或目录已变化，请重新扫描")
 
     async def list_catalog(self, payload=None, page: int = 1, page_size: int = 30, query: str = "", platform: str = ""):
-        from search_library import search
         try:
             if isinstance(page, dict):
                 payload, page = page, 1
@@ -3755,14 +3609,14 @@ class Plugin:
                 if source in ("all", "官方"):
                     if not self._catalog_loaded and self._catalog_job:
                         await asyncio.shield(self._catalog_job)
-                    rows.extend(("官方", g) for g in self._catalog_items)
+                    rows.append(("官方", self._catalog_items))
                     for items in self._platform_cache.values():
-                        rows.extend(("官方", g) for g in items)
+                        rows.append(("官方", items))
                 if source in ("all", "我的云盘"):
                     for name, (_, entries) in self._personal.items():
                         if provider and name != provider:
                             continue
-                        rows.extend(("我的云盘", g) for g in entries.values())
+                        rows.append(("我的云盘", entries.values()))
                 if source in ("all", "多网盘", "资源池"):
                     try:
                         service = (await self._classic.service())._get_tianyi_service()
@@ -3771,31 +3625,28 @@ class Plugin:
                                 self._pool_job = asyncio.create_task(service._load_resource_pool_catalog(
                                     force_refresh=bool(opts.get("refresh"))))
                             pool = await asyncio.shield(self._pool_job)
-                            rows.extend(("资源池", g) for g in pool["entries"])
+                            rows.append(("资源池", pool["entries"]))
                             if pool.get("stale"):
                                 warning = "当前显示缓存，稍后可重新刷新"
                         else:
                             for catalog in (service.catalog, service.gba_catalog, service.ps1_catalog):
-                                rows.extend(("多网盘", g) for g in catalog.entries)
+                                rows.append(("多网盘", catalog.entries))
                     except Exception as exc:
                         decky.logger.warning("Catalogue unavailable: %s", exc)
                         if source == "资源池":
                             return _err("腾讯文档读取失败，请检查网络或文档访问权限后重试")
                         warning = "多网盘目录暂不可用"
-                grouped = await asyncio.to_thread(search, rows, query, platform, opts.get("genre"), _group_catalog_items, limit)
+                grouped = await asyncio.to_thread(self._library.search, rows, query, platform, opts.get("genre"), limit)
                 if generation != self._pages.generation and source in ("all", "我的云盘"):
                     return _err("云盘目录已变化，请刷新结果")
                 self._pages.put(key,grouped,warning)
-            total = len(grouped)
-            start = (page - 1) * page_size
-            end = start + page_size
-
+            items, total, more = grouped.page(page, page_size)
             return _ok({
-                "items": self._enrich_cover(grouped[start:end]), "warning": warning, "snapshot": snapshot,
+                "items": self._enrich_cover(items), "warning": warning, "snapshot": snapshot,
                 "page": page,
                 "page_size": page_size,
                 "total": total,
-                "has_more": end < total,
+                "has_more": more,
             })
         except Exception as e:
             decky.logger.error("list_catalog failed: %s", e)

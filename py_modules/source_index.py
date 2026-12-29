@@ -2,69 +2,17 @@
 import asyncio
 from collections import deque
 import hashlib
-import json
 import os
 from pathlib import Path
-import sqlite3
 import uuid
 from urllib.parse import urljoin, urlsplit, unquote
 from xml.etree import ElementTree
 
 import aiohttp
+from deckystore_native import index_path, sync_index, local_files
 
 CLOUD = ("天翼","百度")
 SOURCES = (*CLOUD,"本地/NAS","WebDAV")
-
-
-def index_path(state, provider):
-    return Path(state) / ("library-" + str(CLOUD.index(provider)) + ".sqlite3")
-
-
-def sync_index(state, provider, key, path, entries=None):
-    """Update changed rows in one transaction. Never store authorization or download URLs."""
-    db = index_path(state, provider)
-    if entries is None and not db.exists():
-        raise ValueError("还没有本地索引，请先扫描并保存")
-    db.parent.mkdir(parents=True, exist_ok=True)
-    db.touch(mode=0o600, exist_ok=True)
-    conn = sqlite3.connect(db)
-    try:
-        with conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS scope (session TEXT, folder TEXT)")
-            conn.execute("CREATE TABLE IF NOT EXISTS games (gid TEXT PRIMARY KEY, entry TEXT)")
-            scope = conn.execute("SELECT * FROM scope").fetchone()
-            expected = (key.hex(), path)
-            if entries is None:
-                if scope != expected:
-                    raise ValueError("登录或目录已变化，请重新扫描")
-                return {gid:json.loads(row) for gid,row in conn.execute("SELECT * FROM games")}
-            if scope != expected:
-                conn.execute("DELETE FROM games")
-                conn.execute("DELETE FROM scope")
-                conn.execute("INSERT INTO scope VALUES (?,?)",expected)
-            fields = ("game_id","title","file_name","platform","size_bytes","origin","server",
-                      "category_parent","remote_id","parent")
-            old = {row[0] for row in conn.execute("SELECT gid FROM games")}
-            conn.executemany("DELETE FROM games WHERE gid=?", ((gid,) for gid in old-entries.keys()))
-            conn.executemany("""INSERT INTO games VALUES (?,?)
-                ON CONFLICT(gid) DO UPDATE SET entry=excluded.entry WHERE entry!=excluded.entry""",
-                ((gid,json.dumps({k:item[k] for k in fields if k in item},ensure_ascii=False))
-                 for gid,item in entries.items()))
-    finally:
-        conn.close()
-
-
-def local_files(parent):
-    rows = []
-    with os.scandir(parent) as files:
-        for f in files:
-            if f.name.startswith(".") or f.is_symlink():
-                continue
-            if f.is_dir(follow_symlinks=False):
-                rows.append((f.path,f.name,True,0))
-            elif f.is_file(follow_symlinks=False):
-                rows.append((f.path,f.name,False,f.stat(follow_symlinks=False).st_size))
-    return sorted(rows)
 
 
 def dav_list(parent, data):

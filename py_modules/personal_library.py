@@ -1,34 +1,13 @@
 """Read-only, user-selected cloud folder. The search index contains no credentials or links."""
 from collections import deque
 import asyncio
-import hashlib
 import os
 from pathlib import PurePosixPath
-import re
 import uuid
 
 import aiohttp
-from install_pipeline import ROM_EXTENSIONS, normalize_platform, classify_game
-
-
-def identify(path):
-    parts = PurePosixPath(path).parts
-    name = parts[-1]
-    if name.startswith(".") or not PurePosixPath(name).stem.strip(". ") or re.search(r"\.part\d+\.rar$", name, re.I):
-        return None
-    ext = PurePosixPath(name).suffix.lower()
-    platform = next((normalize_platform(x) for x in reversed(parts[:-1])
-                     if normalize_platform(x) in {*ROM_EXTENSIONS, "pc"}), "")
-    if ext in {".cue", ".m3u"}:
-        return None  # A playlist alone is not playable.
-    if ext in {".7z", ".zip", ".rar"}:
-        platform = platform or "pc"
-    elif ext not in ROM_EXTENSIONS.get(platform, set()):
-        matches = [p for p, formats in ROM_EXTENSIONS.items() if ext in formats]
-        if len(matches) != 1 or ext in {".gz", ".md"}:
-            return None
-        platform = matches[0]
-    return platform, PurePosixPath(name).stem
+from install_pipeline import classify_game
+from deckystore_native import identify, personal_id, session_key
 
 
 async def tianyi_page(cred, parent, page, client):
@@ -120,7 +99,7 @@ async def _scan(provider,auth,path,progress,previous,client):
                 if folder:
                     pending.append((key, full))
                     continue
-                gid = "personal_" + hashlib.sha256(f"{provider}/{key}/{full}".encode()).hexdigest()[:24]
+                gid = personal_id(provider, key, full)
                 old = previous.get(gid) if previous else None
                 if old and old.get("size_bytes")==size and old.get("parent")==parent:
                     index[gid] = old
@@ -136,10 +115,6 @@ async def _scan(provider,auth,path,progress,previous,client):
         if progress is not None:
             progress.update(folders=len(seen),count=len(index),remaining=len(pending))
     return index
-
-
-def session_key(auth):
-    return hashlib.sha256(str(getattr(auth, "cookie", auth)).encode()).digest()
 
 
 async def credentials(plugin, provider):

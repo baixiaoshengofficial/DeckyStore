@@ -8,16 +8,11 @@ import re
 import shutil
 import tempfile
 import uuid
-import threading
+from deckystore_native import digest, Transfer
 from task_journal import atomic_json
 
 import install_storage
 import installed_games
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream,"sha256").hexdigest()
 
 
 def newer(current, candidate):
@@ -71,37 +66,6 @@ def exchange(left,right):
         raise OSError(ctypes.get_errno(),"文件系统不支持交换路径，已保留两个副本")
 
 
-class Transfer:
-    """One move job. Cancellation is only accepted before publishing the copy."""
-    def __init__(self, gid):
-        self.stopped = threading.Event()
-        self.lock = threading.Lock()
-        self.status = dict(game_id=gid, running=True, phase="检查目录", done=0, total=0, cancellable=True)
-
-    def report(self, **fields):
-        with self.lock:
-            self.status.update(fields)
-
-    def snapshot(self):
-        with self.lock:
-            return self.status.copy()
-
-    def cancel(self):
-        with self.lock:
-            if self.status["cancellable"]:
-                self.stopped.set()
-                self.status.update(phase="正在停止", cancellable=False)
-
-    def check(self):
-        if self.stopped.is_set():
-            raise ValueError("已取消迁移，原游戏未改动")
-
-    def commit(self):
-        with self.lock:
-            self.check()
-            self.status.update(phase="切换路径",cancellable=False)
-
-
 def inventory(root, job):
     rows = {}
     def fail(exc):
@@ -123,34 +87,14 @@ def inventory(root, job):
 
 def copy_verified(src, tmp, before, job):
     size=sum(info[0] for info in before.values())
-    done=0
     expected={}
     job.report(phase="复制文件", total=size*2)
-    def stream(file, output=None):
-        nonlocal done
-        checksum=hashlib.sha256()
-        with file.open("rb") as reader:
-            while True:
-                job.check()
-                block=reader.read(2*1024**2)
-                if not block:
-                    break
-                checksum.update(block)
-                if output:
-                    output.write(block)
-                done+=len(block)
-                job.report(done=done)
-        return checksum.digest()
-
     def copy(old,new):
         job.check()
         rel=Path(old).relative_to(src)
         if rel not in before:
             raise ValueError("迁移期间目录发生变化")
-        with open(new,"xb") as writer:
-            expected[rel]=stream(Path(old),writer)
-            writer.flush()
-            os.fsync(writer.fileno())
+        expected[rel]=job.stream(old,new)
         shutil.copystat(old,new)
         return new
 
@@ -159,7 +103,7 @@ def copy_verified(src, tmp, before, job):
     if inventory(tmp,job).keys()!=before.keys() or expected.keys()!=before.keys():
         raise ValueError("迁移期间目录发生变化")
     for rel,checksum in expected.items():
-        if stream(tmp/rel)!=checksum:
+        if job.stream(tmp/rel)!=checksum:
             raise ValueError("迁移文件校验失败")
     if inventory(src,job)!=before:
         raise ValueError("迁移期间原文件发生变化")

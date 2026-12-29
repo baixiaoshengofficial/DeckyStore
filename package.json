@@ -1,6 +1,6 @@
 {
   "name": "deckystore",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "DeckyStore for Steam Deck",
   "type": "module",
   "scripts": {
@@ -12,7 +12,7 @@
     "package": "python3 tools/package.py",
     "typecheck": "tsc --noEmit",
     "test:ui": "node tests/frontend.mjs",
-    "test:rust": "cargo test --locked --manifest-path newfreedeck_core/Cargo.toml"
+    "test:rust": "cargo test --locked --manifest-path newfreedeck_core/Cargo.toml && cargo test --features extension --release --locked --manifest-path native/Cargo.toml"
   },
   "devDependencies": {
     "@decky/rollup": "^1.0.2",

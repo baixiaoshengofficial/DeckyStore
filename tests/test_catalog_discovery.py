@@ -5,7 +5,7 @@ import pytest
 
 import main
 import personal_library as drive
-from search_library import display_size, download_bytes, public_text, search
+from deckystore_native import display_size, download_bytes, Library
 
 
 @pytest.mark.parametrize("data,expected", [
@@ -37,13 +37,14 @@ async def test_filter_before_pagination_and_snapshot_isolation():
 
 def test_search_punctuation_category_boundaries_and_private_cache():
     row=dict(title="Demo_Ａ-B",title_en="Next",categories=["动作冒险","射击"],platform="pc")
+    lib = Library()
     def find(query,origin="官方"):
-        return search([(origin,row)], query,"all","all",lambda items:items)
+        return lib.search([(origin,[row])], query)
     assert find("demoab 射击")
     assert not find("abnext")
-    before=public_text.cache_info()
+    before=lib.indexed_sources
     assert find("demoab","我的云盘")
-    assert before==public_text.cache_info()
+    assert before==lib.indexed_sources
 
 
 @pytest.mark.asyncio

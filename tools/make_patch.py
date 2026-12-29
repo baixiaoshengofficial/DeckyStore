@@ -6,6 +6,10 @@ import shutil
 import sys
 import tempfile
 
+if not (Path(__file__).resolve().parents[1] / "py_modules/deckystore_native.so").is_file():
+    from build_native import build_native
+    build_native()
+
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"py_modules"))
 from game_maintenance import digest, files, newer
 

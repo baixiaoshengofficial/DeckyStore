@@ -4,6 +4,7 @@
 import os
 import re
 from typing import Dict, Any, List, Optional, Tuple
+from deckystore_native import ROM_EXTENSIONS, normalize_platform
 
 # ── 归档扩展名 ─────────────────────────
 
@@ -12,46 +13,6 @@ ARCHIVE_EXTENSIONS = {
     ".001", ".002", ".003",  # 分卷后缀（检测时看完整名）
     ".z01", ".z02", ".z03",  # split ZIP 分卷 (.z01-.z99)
 }
-
-# ── ROM 扩展名（按平台）────────────────
-
-ROM_EXTENSIONS: Dict[str, set] = {
-    "switch":  {".xci", ".nsp", ".nsz", ".xcz"},
-    "ps1":     {".cue", ".chd", ".pbp", ".m3u", ".bin", ".iso", ".img"},
-    "ps2":     {".iso", ".chd", ".cso", ".gz"},
-    "ps3":     {".pkg", ".iso"},  # PS3 多为文件夹格式，单独处理
-    "psp":     {".iso", ".cso", ".pbp"},
-    "3ds":     {".3ds", ".cia", ".cci", ".cxi"},
-    "gba":     {".gba", ".agb", ".gb", ".gbc"},
-    "nds":     {".nds", ".ids"},
-    "fc":      {".nes", ".fds", ".unf", ".unif"},
-    "md":      {".md", ".bin", ".gen", ".smd", ".32x"},
-}
-
-# ── 平台别名归一化 ─────────────────────
-
-PLATFORM_ALIASES: Dict[str, str] = {
-    "ns": "switch",
-    "nes": "fc",
-    "famicom": "fc",
-    "snes": "sfc",
-    "megadrive": "md",
-    "genesis": "md",
-    "gameboy": "gb",
-    "gameboyadvance": "gba",
-    "nintendods": "nds",
-    "psx": "ps1",
-    "playstation": "ps1",
-    "playstation2": "ps2",
-    "playstation3": "ps3",
-    "playstationportable": "psp",
-}
-
-
-def normalize_platform(platform: str) -> str:
-    """归一化平台名。ns→switch, nes→fc 等。"""
-    p = str(platform or "").strip().lower()
-    return PLATFORM_ALIASES.get(p, p)
 
 
 # ── 平台是否为文件夹分发 ─────────────────

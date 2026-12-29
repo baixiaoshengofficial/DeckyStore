@@ -1,35 +1,9 @@
 """Non-blocking local catalog fallback and shared refresh requests."""
 import asyncio
-import csv
 import json
-import logging
-from pathlib import Path
 import time
 
-log = logging.getLogger(__name__)
-
-
-def read_catalog(cache, bundled):
-    try:
-        games = json.loads(Path(cache).read_text(encoding="utf-8"))
-        if isinstance(games, list) and games and all(isinstance(g, dict) for g in games):
-            return games
-    except (OSError, ValueError):
-        pass
-    try:
-        with Path(bundled).open(encoding="utf-8-sig", newline="") as stream:
-            games = []
-            for row in csv.DictReader(stream):
-                if not row.get("title") or not row.get("down_url"):
-                    continue
-                row["platform"] = (row.get("platform") or "pc").strip().lower()
-                row["genre"] = row.get("categories") or ""
-                row["size_text"] = row.get("size_text") or row.get("filesize_z") or ""
-                games.append(row)
-            return games
-    except (OSError, ValueError, csv.Error) as exc:
-        log.warning("Bundled catalog unavailable: %s", exc)
-        return []
+from deckystore_native import read_catalog
 
 
 class RefreshQueue:

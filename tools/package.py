@@ -7,6 +7,7 @@ import stat
 import subprocess
 from urllib.request import urlopen
 import zipfile
+from build_native import build_native
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = Path(os.getenv("DECKYSTORE_CACHE", ROOT / ".cache")).resolve()
@@ -65,9 +66,10 @@ def package():
     subprocess.run(["node", "tests/frontend.mjs"], check=True)
     subprocess.run(["cargo", "build", "--release", "--locked"], cwd="newfreedeck_core", check=True)
     shutil.copy2("newfreedeck_core/target/release/libnewfreedeck_core.so", "py_modules")
+    build_native()
     output = Path("release/DeckyStore.zip")
     output.parent.mkdir(exist_ok=True)
-    files = [Path(f) for f in ("main.py", "plugin.json", "package.json", "LICENSE")]
+    files = [Path(f) for f in ("main.py", "plugin.json", "package.json", "LICENSE", "native/THIRD_PARTY.txt")]
     for folder in ("defaults", "dist", "py_modules", "assets", "backend"):
         for file in sorted(Path(folder).rglob("*")):
             if not file.is_file() or {"tests", "__pycache__", "emulator_assets"} & set(file.parts):

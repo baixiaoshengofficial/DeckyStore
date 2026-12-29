@@ -1,4 +1,4 @@
-# DeckyStore 0.4.1
+# DeckyStore 0.5.0
 
 面向 Steam Deck 和 SteamOS x86-64 的 Decky Loader 插件。这是基于 [NewFreedeck 0.3](https://github.com/panyiwei-home/Freedeck/releases/tag/N03) 与 [Freedeck 0.6](https://github.com/panyiwei-home/Freedeck/releases/tag/0.6) 发布附件的整合测试版。原项目目录保持不变。
 
@@ -6,11 +6,19 @@
 
 1. 备份 `~/.local/share/NewFreedeck/`、`~/.local/share/Freedeck/`、游戏存档和 Steam 的 `shortcuts.vdf`。首次启动可能迁移旧记录与快捷方式。
 2. 停用原插件，避免两个进程同时写入记录、注册菜单或争用本机端口 20064 和 20065。
-3. 在 Decky Loader 的开发者选项中安装 [DeckyStore-0.4.1.zip](https://github.com/baixiaoshengofficial/DeckyStore/releases/download/deckystore-v0.4.1/DeckyStore-0.4.1.zip)，重载插件。源码包用于开发。
+3. 在 Decky Loader 的开发者选项中安装 [DeckyStore-0.5.0.zip](https://github.com/baixiaoshengofficial/DeckyStore/releases/download/deckystore-v0.5.0/DeckyStore-0.5.0.zip)，重载插件。源码包用于开发。
 4. 打开「首页 → 游戏库」。天翼下载沿用 0.3 的登录和目录。「多网盘」管理 0.6 的网盘会话、任务、安装记录和云存档。百度授权入口在「网盘授权与云存档」，如无可用配置，先保存自己的 OpenAPI 应用信息。
 5. 在「已安装」核对记录。两个来源按安装路径去重。多网盘记录保留来源标记，卸载请求交给对应的管理模块。请先用可恢复的测试游戏验证云存档。
 
 插件默认使用普通用户权限。关屏下载、自动休眠和部分系统操作可能受设备权限影响。沿用原作者的研发测试用途说明，请只使用有权访问的账号和资源。
+
+## 0.5.0 原生模块
+
+[升级、回退和真机检查清单](TEST-0.5.0.md)
+
+`native/` 通过 PyO3 提供 CPython ABI3 扩展。主库、平台目录和精选页共用 Rust 分组与分页，翻页时只生成当前页的记录。首次建索引会用到额外时间和内存，后续官方库搜索复用索引。更新官方目录时应替换整个列表，避免原地修改导致索引过期。个人盘与社区条目只随当前查询及有限的分页快照保留。
+
+本版保留 Decky 的 Python 后端入口、网盘协议、下载调度和云存档等业务模块，以及 React 界面。安装包仍包含 92 个 Python 文件。两个原生库都随包分发。
 
 ## 0.4.1 真机测试重点
 
@@ -75,13 +83,13 @@ python3 tools/make_patch.py /games/v1 /games/v2 /export/demo-patch --gid demo --
 
 ## 基础功能
 
-[安装、回退与实机检查清单](TEST-0.4.1.md)
+[安装、回退与实机检查清单](TEST-0.5.0.md)
 
 - 新增「诊断」，展示安装盘可用空间、目录数量、运行组件状态和已恢复的主库任务数。
 - 主库使用独立的任务记录、临时安装目录和校验流程。升级前请让旧版任务完成。自动清理仅允许处理已成功安装的归档。解压失败和导入失败可以分别重试。
 - 统一使用已设置的安装目录。个人盘可以停止扫描，扫描失败时保留同一会话上一次成功的结果。搜索支持标题优先、分类别名和分页结果复用。
 - 主库 PC 自动云存档首次使用默认关闭，沿用已有设置。冲突在首页处理，恢复前先校验全部文件并备份会被替换的本地存档。主库天翼接口启用证书校验。
-- 新模块包括 `task_journal.py`、`install_storage.py`、`save_safety.py`、`search_library.py` 以及 `src/DevicePanel.tsx`。多网盘兼容模块仍独立运行。
+- 新模块包括 `task_journal.py`、`install_storage.py`、`save_safety.py`、`native/src/catalog.rs` 以及 `src/DevicePanel.tsx`。多网盘兼容模块仍独立运行。
 
 ## 使用说明
 
@@ -102,7 +110,8 @@ python3 tools/make_patch.py /games/v1 /games/v2 /export/demo-patch --gid demo --
 | 云存档与历史 | 保留 0.3 的天翼自动同步和冲突处理，0.6 的百度备份、恢复和游玩记录使用多网盘页面 |
 | 关屏下载、运行库修复、Steam 菜单、模拟器包与 CRT | 延续 0.6 的页面和任务流程，补上街机模拟器下载接口 |
 | 统一已安装视图 | `py_modules/library_index.py` 读取旧记录，保留独立配置和任务数据库 |
-| 目录与下载 | `py_modules/catalog_source.py` 从缓存和随包 CSV 恢复，合并并发刷新。主下载链路由 Python 管理 aria2，Rust 提供解压、目录与 Steam 相关接口 |
+| 目录与下载 | `native/src/storage.rs` 读取缓存、随包 CSV 和 SQLite 索引，`catalog_source.py` 合并并发刷新。主下载链路由 Python 管理 aria2，Rust 提供解压、目录与 Steam 相关接口 |
+| 游戏维护 | `native/src/transfer.rs` 负责分块复制、校验和取消，`game_maintenance.py` 处理目录检查及回退 |
 | 插件更新 | `py_modules/classic/updates.py` 校验版本、包名、SHA-256、文件路径和必要文件，保留上一版备份 |
 
 兼容层使用 `classic_` 前缀区分同名 RPC，在第一次调用时启动旧服务。0.6 的前端和业务服务仍有较大的源文件。此次重写集中在入口、生命周期、跨版本调度、搜索、下载控制、更新和构建流程。两套存档历史、下载队列与登录凭证各自独立。
@@ -123,7 +132,7 @@ npm run package
 
 `npm run package` 会校验两份上游 ZIP 的 SHA-256，提取运行工具、离线目录、网页和存档清单，执行 TypeScript 检查、Rollup 编译、模拟 Decky 路由测试、Rust 编译与 ZIP 完整性检查。安装包包含兼容模块使用的 Node.js、aria2、7zz、PS3 ISO 工具及随附许可。调试缓存、依赖目录和源码映射不会进入安装包。
 
-首次构建需要连接 GitHub。离线构建可通过 `DECKYSTORE_CACHE` 指向含有 `0.6.zip` 和 `N03.zip` 的缓存目录。对应文件名与校验值见 `tools/package.py`。生成资源后可使用 `npm run build` 单独重建界面。
+首次构建需要下载 Cargo 依赖和 GitHub 附件。测试与打包均会构建原生库，单独运行可用 `python3 tools/build_native.py`。离线构建可通过 `DECKYSTORE_CACHE` 指向含有 `0.6.zip` 和 `N03.zip` 的缓存目录。对应文件名与校验值见 `tools/package.py`。生成资源后可使用 `npm run build` 单独重建界面。
 
 ### 离线运行测试
 
